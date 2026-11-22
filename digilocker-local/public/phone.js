@@ -48,6 +48,7 @@ if (form || document.body.dataset.phonePageExpiry) {
     const heading = document.createElement("h1"); heading.textContent = "Session ended";
     const message = document.createElement("p"); message.textContent = form?.dataset.ended || "Return to the kiosk to start again. You can close this tab.";
     panel.append(heading,message);
+    addQrRetry(panel);
   }
   function check() {
     if (ended) return;
@@ -95,3 +96,39 @@ if (form || document.body.dataset.phonePageExpiry) {
   window.addEventListener("pageshow",check);
   check();
 }
+
+
+// Native photo capture works on the private HTTP demo as well as HTTPS.
+// QR images are decoded on this phone and never uploaded.
+function addQrRetry(panel) {
+  if (!panel || panel.querySelector('[data-qr-retry]')) return;
+  const section = document.createElement('section'); section.dataset.qrRetry = 'true';
+  const note = document.createElement('p');
+  note.textContent = 'On the kiosk, choose DigiLocker or Refresh QR. Then scan the new QR below.';
+  const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Scan kiosk QR again';
+  const input = document.createElement('input'); input.type = 'file'; input.accept = 'image/*'; input.setAttribute('capture','environment'); input.hidden = true;
+  const status = document.createElement('p'); status.setAttribute('role','status');
+  button.addEventListener('click', () => input.click());
+  input.addEventListener('change', async () => {
+    const file = input.files[0]; if (!file) return;
+    button.disabled = true; status.textContent = 'Reading QR?';
+    let bitmap;
+    try {
+      if (file.size > 20 * 1024 * 1024) throw new Error('Please take a smaller photo of the QR.');
+      bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas'); canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
+      const context = canvas.getContext('2d'); context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      const pixels = context.getImageData(0,0,canvas.width,canvas.height);
+      const result = jsQR(pixels.data,pixels.width,pixels.height);
+      if (!result) throw new Error('QR not found. Take a clear, close photo of the kiosk QR and try again.');
+      const url = new URL(result.data);
+      if (url.origin !== location.origin || !/^\/digilocker\/start\/[A-Za-z0-9_-]+$/.test(url.pathname) || url.search || url.hash || url.username || url.password) throw new Error('Scan the DigiLocker QR from this kiosk.');
+      location.assign(url.href);
+    } catch (error) { status.textContent = error.message || 'Could not read the QR. Try again, or use your phone Camera app.'; }
+    finally { bitmap?.close(); input.value = ''; button.disabled = false; }
+  });
+  const hint = document.createElement('p'); hint.textContent = 'If the camera does not open, use your phone Camera app to scan the new kiosk QR.';
+  section.append(note,button,input,status,hint); panel.append(section);
+}
+if (document.body.dataset.phoneRetry) addQrRetry(document.querySelector('.phone'));

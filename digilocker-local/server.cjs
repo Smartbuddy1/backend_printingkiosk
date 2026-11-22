@@ -11,7 +11,7 @@ const { dictionaries } = require("./i18n.cjs");
 const phone = require("./phone-pages.cjs");
 const { appOverlay, htmlOverlay } = require("./integration/overlay.cjs");
 const { localHost } = require("./config.cjs");
-const TYPES = { ".js":"text/javascript", ".mjs":"text/javascript", ".css":"text/css", ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".webp":"image/webp", ".gif":"image/gif", ".svg":"image/svg+xml", ".ico":"image/x-icon", ".woff":"font/woff", ".woff2":"font/woff2", ".ttf":"font/ttf", ".pdf":"application/pdf" };
+const TYPES = { ".html":"text/html", ".js":"text/javascript", ".mjs":"text/javascript", ".css":"text/css", ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".webp":"image/webp", ".gif":"image/gif", ".svg":"image/svg+xml", ".ico":"image/x-icon", ".woff":"font/woff", ".woff2":"font/woff2", ".ttf":"font/ttf", ".pdf":"application/pdf" };
 const PHONE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 function createService(config, options = {}) {
   const provider = options.provider || new Provider(config);
@@ -166,8 +166,8 @@ function createService(config, options = {}) {
         if(!config.enabled)throw new Failure("NOT_FOUND",404);
         await store.sweep();
         limiter.take(peer(req),600);
-        if(req.method==="GET" && ["/digilocker/phone.css","/digilocker/phone.js"].includes(url.pathname)){
-          const filename=url.pathname.endsWith("css")?"phone.css":"phone.js";
+        if(req.method==="GET" && ["/digilocker/phone.css","/digilocker/phone.js","/digilocker/qr-reader.js"].includes(url.pathname)){
+          const filename=url.pathname.split('/').pop();
           return send(res,200,TYPES[path.extname(filename)]+"; charset=utf-8",fs.readFileSync(path.join(__dirname,"public",filename)));
         }
         if(req.method==="GET" && ["/digilocker/runtime.js","/digilocker/kiosk.js","/digilocker/kiosk.css"].includes(url.pathname)){
@@ -328,12 +328,13 @@ function createService(config, options = {}) {
       // The local kiosk shell is never exposed on the phone/tunnel host.
       if(config.hosted)throw new Failure("NOT_FOUND",404);
       kioskOrigin(req);
-      res.setHeader("Content-Security-Policy",`default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' ${config.preview?"":config.agent}; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`);
+      res.setHeader("Content-Security-Policy",`default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' blob: ${config.preview?"":config.agent}; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`);
       if(req.method==="GET" && ["/","/index.html"].includes(url.pathname))return html(res,200,config.lanDemo?kioskHtml.replace('<body>', '<body><div role="status" style="position:fixed;bottom:0;left:0;right:0;z-index:99999;background:#fff3c4;color:#473900;text-align:center;font:13px sans-serif;padding:6px;pointer-events:none">Wi-Fi demo '+String(options.version||'')+' — sample documents only; payment and printing are simulated</div>'):kioskHtml);
       if(req.method==="GET" && url.pathname==="/app.js")return send(res,200,"text/javascript; charset=utf-8",kioskSource);
       if(req.method==="GET" && url.pathname==="/config.js")return send(res,200,"text/javascript; charset=utf-8",`window.PRINTING_KIOSK_CONFIG=${JSON.stringify({backendUrl:config.localOrigin,publicFrontendUrl:config.localOrigin,localAgentUrl:config.preview?config.localOrigin:config.agent,kioskId:config.preview?"LOCAL-KIOSK":config.kioskId,testHooks:false})};`);
       if(url.pathname.startsWith("/api/") || url.pathname.startsWith("/mobile-upload/")){
         if(!config.preview)return await proxyBackend(req,res,url);
+        if(config.mode==="mock" && options.demoUpload && await options.demoUpload(req,res,config.localOrigin))return;
         if(req.method==="GET" && ["/api/kiosk/config","/api/public/services"].includes(url.pathname))return json(res,200,{services:[],pricing:{},kiosk:{kioskId:"LOCAL-KIOSK"}});
         return json(res,404,{error:"Unavailable in isolated local preview"});
       }

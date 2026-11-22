@@ -3,7 +3,7 @@ const { escapeHtml: h } = require("./security.cjs");
 const { translator } = require("./i18n.cjs");
 function shell(language, title, body, mock = false, script = false) {
   const t = translator(language);
-  return `<!doctype html><html lang="${h(language)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${h(title)} · DigiLocker</title><link rel="stylesheet" href="/digilocker/phone.css"></head><body><main class="phone"><div class="phone-brand"><span aria-hidden="true">▧</span> DigiLocker <small>→ Printing Kiosk</small></div>${mock ? `<p class="test-label">${h(t("mock"))}</p>` : ""}<h1>${h(title)}</h1>${body}<footer>${h(t("consent"))}</footer></main>${script ? '<script src="/digilocker/phone.js" defer></script>' : ""}</body></html>`;
+  return `<!doctype html><html lang="${h(language)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${h(title)} · DigiLocker</title><link rel="stylesheet" href="/digilocker/phone.css"></head><body><main class="phone"><div class="phone-brand"><span aria-hidden="true">▧</span> DigiLocker <small>→ Printing Kiosk</small></div>${mock ? `<p class="test-label">${h(t("mock"))}</p>` : ""}<h1>${h(title)}</h1>${body}<footer>${h(t("consent"))}</footer></main>${script ? '<script src="/digilocker/qr-reader.js" defer></script><script src="/digilocker/phone.js" defer></script>' : ""}</body></html>`;
 }
 function documents(session, config) {
   const t = translator(session.language);
@@ -12,7 +12,7 @@ function documents(session, config) {
 }
 function result(language, config, success = true, code = "generic") {
   const t = translator(language);
-  return shell(language, t(success ? "sent" : "failed"), `<div class="result ${success ? "ok" : "error"}" role="status">${success ? "✓" : "!"}</div><p>${h(t(success ? "sentNote" : code))}</p>${config.mode === "live" ? `<p><a href="${h(config.endpoints.logout)}" rel="noreferrer">${h(t("logout"))}</a></p>` : ""}`, config.mode === "mock", true).replace("<body>", `<body data-phone-page-expiry="${Date.now()+(success?15000:30000)}">`);
+  return shell(language, t(success ? "sent" : "failed"), `<div class="result ${success ? "ok" : "error"}" role="status">${success ? "✓" : "!"}</div><p>${h(t(success ? "sentNote" : code))}</p>${config.mode === "live" ? `<p><a href="${h(config.endpoints.logout)}" rel="noreferrer">${h(t("logout"))}</a></p>` : ""}`, config.mode === "mock", true).replace("<body>", `<body ${success ? `data-phone-page-expiry="${Date.now()+15000}"` : 'data-phone-retry="true"'}>`);
 }
 function password(session,config,error=null){
   const t=translator(session.language),file=session.pending.find(f=>f.encrypted);

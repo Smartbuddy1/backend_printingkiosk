@@ -52,6 +52,10 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   };
   await start();
   const req = async (route, body, headers = {}, method = body === undefined ? 'GET' : 'POST') => {
+    if (method !== 'GET' && /^\/api\/super-admin\/(services|kiosk-services|kiosks|projects|kioskAdmins)(\/|$)/.test(route)) {
+      const snapshot = await (await fetch(origin + '/api/super-admin/snapshot', {headers})).json();
+      headers = {...headers, 'X-Kiosk-Config-Version': String(snapshot.data.config.version)};
+    }
     const r = await fetch(origin + route, { method, headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, data: await r.json() };
   };
@@ -77,6 +81,17 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   assert.equal(scanConfig.services.find(s=>s.id===scanId)?.mode,'scan');
   assert.equal((await req('/api/scanner/capture',{})).status,503,'EC2 cannot access scanner hardware');
   assert.equal((await req('/api/super-admin/services/'+scanId,{enabled:false},admin,'PUT')).status,200);
+  const privateId='scope-private';
+  assert.equal((await req('/api/super-admin/services',{id:privateId,title:'Private',mode:'upload',enabled:true,kioskIds:[ids[0]],projectIds:[projectId]},admin)).status,201);
+  const other=(await req('/api/kiosk/config?kioskId='+ids[1])).data;
+  assert.ok(!other.services.some(s=>s.id===privateId));
+  assert.equal((await req('/api/super-admin/services/'+privateId,{kioskIds:[]},admin,'PUT')).status,400);
+  assert.equal((await req('/api/super-admin/services',{id:'scope-shared',title:'Shared',mode:'digilocker',enabled:true,kioskIds:[],projectIds:[projectId]},admin)).status,201);
+  const edited=await req('/api/super-admin/kiosk-services/'+ids[0]+'/scope-shared',{title:'Only first kiosk'},admin,'PUT');
+  assert.equal(edited.status,200);assert.deepEqual(edited.data.record.kioskIds,[ids[0]]);
+  const after=(await req('/api/super-admin/snapshot',undefined,admin)).data.data;
+  assert.equal(after.services.find(s=>s.id==='scope-shared').title,'Shared');
+  assert.ok(!after.services.find(s=>s.id==='scope-shared').excludedKioskIds.includes(ids[1]));
   const identity = { kioskId: ids[0], deviceId, channel: 'staging' };
   assert.equal((await req('/api/kiosk/managed-update/enroll', { ...identity, setupCode: 'WRONG' })).status, 403);
   const enrolled = await req('/api/kiosk/managed-update/enroll', { ...identity, setupCode }); assert.equal(enrolled.status, 200);

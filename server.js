@@ -4512,6 +4512,9 @@ function validateSuperAdminRecord(collection, record, existing = null) {
   }
 
   if (collection === "services") {
+    if (existing?.kioskIds?.length && !(record.kioskIds || []).length) {
+      return "Select at least one kiosk. To offer a service project-wide, create a project service separately.";
+    }
     if (!(record.projectIds || []).length) {
       return "Select at least one existing project before assigning this service.";
     }

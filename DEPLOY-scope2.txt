@@ -1,0 +1,22 @@
+Printing Kiosk scope.2 deployment
+
+Fixes: kiosk DigiLocker Configure uses kiosk-only copy-on-edit; changing projects
+preserves explicit kiosk restrictions; removing a project retains restrictions
+for the remaining kiosks; backend rejects accidentally clearing a private scope.
+Existing project-wide services still work. Create a separate project service to
+intentionally offer a private service project-wide.
+Includes current frontend scan/orientation, blank filtering and preview changes.
+Already incorrect live assignments are not guessed or automatically deleted.
+Review affected kiosks in Super Admin after deployment.
+
+Backend: git pull --ff-only origin main, npm ci --omit=dev, restart your EXISTING
+backend process/service using its current deployment procedure. Preserve env,
+database and uploads. This update does not run a migration or touch live data.
+Frontend: git pull --ff-only origin main, npm run build:production; publish dist
+through your existing website deployment. Hard-refresh admin tabs (scope.2).
+Deploy backend before frontend. Mini-PC installed apps require their separate
+setup/update; pulling EC2 does not install a desktop ZIP.
+
+Validation: local isolated admin/kiosk regression suite, two-kiosk production
+backend HTTP fixtures including shared edit, private creation and scope rejection,
+and production frontend build. Real EC2 database/hardware not tested or changed.

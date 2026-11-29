@@ -2442,7 +2442,8 @@ function razorpayStatus() {
     gateway: "razorpay",
     razorpayConfigured: Boolean(config.keyId && config.keySecret),
     razorpayMode: config.mode,
-    webhookConfigured: Boolean(config.webhookSecret)
+    webhookConfigured: Boolean(config.webhookSecret),
+    confirmationVersion: "qr-reconcile-v1"
   };
 }
 
@@ -2531,7 +2532,7 @@ function secureCompare(expected, actual) {
   return crypto.timingSafeEqual(expectedBuffer, actualBuffer);
 }
 
-function razorpayRequest(method, apiPath, body) {
+function razorpayRequest(method, apiPath, body, timeout = 20000) {
   const { keyId, keySecret } = razorpayConfig();
 
   return new Promise((resolve, reject) => {
@@ -2546,7 +2547,7 @@ function razorpayRequest(method, apiPath, body) {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(payload)
         },
-        timeout: 20000
+        timeout
       },
       (response) => {
         const chunks = [];
@@ -2668,7 +2669,78 @@ function shouldQueueAfterPayment(job = {}) {
   return !["Printing", "Completed"].includes(printStatus);
 }
 
+// Provider identifiers and the stored invoice, never client notes, authorize payment.
+function validRazorpayConfirmation(payment, details) {
+  const expected = Number(payment.amountInPaise || Math.round(Number(payment.amount) * 100));
+  return Number.isSafeInteger(expected) && expected > 0 &&
+    details.amountInPaise === expected &&
+    details.currency === String(payment.currency || "INR").toUpperCase() &&
+    (!details.orderId || details.orderId === payment.razorpayOrderId) &&
+    (!details.qrCodeId || details.qrCodeId === payment.razorpayQrCodeId) &&
+    (!details.razorpayPaymentId || !db.payments.some(other =>
+      other !== payment && other.razorpayPaymentId === details.razorpayPaymentId));
+}
+
+async function resolveRazorpayWebhookPayment(details) {
+  const existing = findRazorpayPaymentRecord(details);
+  if (existing || details.orderId || details.qrCodeId || !details.razorpayPaymentId ||
+      !["payment.captured", "payment.failed"].includes(details.event) ||
+      !db.payments.some(payment => payment.razorpayQrCodeId)) return existing;
+  // payment.captured for a direct QR has no order_id or qr_code entity.
+  // Razorpay's authenticated QR lookup binds that payment ID to its actual QR.
+  const collection = await razorpayRequest("GET",
+    `/v1/payments/qr_codes?payment_id=${encodeURIComponent(details.razorpayPaymentId)}`, undefined, 2500);
+  if (!Array.isArray(collection.items) || collection.items.length !== 1) return undefined;
+  details.qrCodeId = String(collection.items[0].id || "");
+  return details.qrCodeId ? findRazorpayPaymentRecord(details) : undefined;
+}
+
+// Existing kiosks already poll this backend route. No new agent/service is needed.
+// Single flight and cooldown bound provider calls even with overlapping browser polls.
+const razorpayQrChecks = new Map();
+async function reconcileRazorpayQrPayment(job) {
+  if (job.paymentStatus === "Payment Success" || !razorpayIsConfigured()) return;
+  const payment = [...db.payments].reverse().find(item => item.jobId === job.jobId &&
+    item.razorpayQrCodeId && item.status !== "Success");
+  if (!payment) return;
+  const key = payment.razorpayQrCodeId, now = Date.now();
+  const previous = razorpayQrChecks.get(key);
+  if (previous?.pending) return previous.pending;
+  if (previous && now - previous.at < 4000) return;
+  for (const [id, entry] of razorpayQrChecks) {
+    if (!entry.pending && now - entry.at >= 4000) razorpayQrChecks.delete(id);
+  }
+  if (razorpayQrChecks.size >= 1000) return;
+  const entry = { at: now, pending: null };
+  razorpayQrChecks.set(key, entry);
+  entry.pending = (async () => {
+    try {
+      const collection = await razorpayRequest("GET",
+        `/v1/payments/qr_codes/${encodeURIComponent(key)}/payments?count=100`, undefined, 2500);
+      for (const entity of Array.isArray(collection.items) ? collection.items : []) {
+        if (!entity.id || entity.status !== "captured" || entity.captured === false ||
+            Number(entity.amount_refunded || 0) > 0 || entity.refunded === true) continue;
+        const details = razorpayWebhookDetails({ event: "payment.captured", payload: {
+          payment: { entity }, qr_code: { entity: { id: key } }
+        } });
+        if (!validRazorpayConfirmation(payment, details)) continue;
+        applyRazorpayWebhookUpdate(payment, { ...details, event: "qr.api.verified" });
+        saveData();
+        break;
+      }
+    } catch {
+      // Temporary provider/network failure must never mark an unpaid job as paid.
+    } finally {
+      entry.at = Date.now();
+      entry.pending = null;
+    }
+  })();
+  await entry.pending;
+}
+
 function applyRazorpayWebhookUpdate(payment, details = {}) {
+  // A late failure/duplicate must not overwrite the successful transaction or requeue it.
+  if (payment.status === "Success") return findJob(payment.jobId);
   const now = new Date().toISOString();
 
   if (details.orderId) payment.razorpayOrderId = details.orderId;
@@ -2676,11 +2748,6 @@ function applyRazorpayWebhookUpdate(payment, details = {}) {
     payment.razorpayPaymentId = details.razorpayPaymentId;
     payment.gatewayTransactionId = details.razorpayPaymentId;
   }
-  if (details.amountInPaise) {
-    payment.amountInPaise = details.amountInPaise;
-    payment.amount = details.amountInPaise / 100;
-  }
-  if (details.currency) payment.currency = details.currency;
   if (details.method) payment.razorpayMethod = details.method;
   if (details.upiReferenceId) payment.upiReferenceId = details.upiReferenceId;
 
@@ -2732,7 +2799,7 @@ function verifyRazorpayWebhookBody(req, rawBody) {
   return { ok: true, verified: true };
 }
 
-function handlePaymentWebhook(req, res, rawBody, body = {}) {
+async function handlePaymentWebhook(req, res, rawBody, body = {}) {
   if (body.raw !== undefined) {
     return json(res, 400, { error: "Invalid Razorpay webhook JSON." });
   }
@@ -2747,7 +2814,12 @@ function handlePaymentWebhook(req, res, rawBody, body = {}) {
     return json(res, 200, { ok: true, duplicate: true, event: details.event });
   }
 
-  const payment = findRazorpayPaymentRecord(details);
+  let payment;
+  try {
+    payment = await resolveRazorpayWebhookPayment(details);
+  } catch {
+    return json(res, 503, { error: "Razorpay QR lookup unavailable. Retry this webhook." });
+  }
 
   if (!payment) {
     return json(res, 202, {
@@ -2759,9 +2831,12 @@ function handlePaymentWebhook(req, res, rawBody, body = {}) {
     });
   }
 
-  rememberRazorpayWebhookEvent(details.eventId);
+  if (details.status === "Success" && !validRazorpayConfirmation(payment, details)) {
+    return json(res, 409, { error: "Razorpay payment does not match the stored invoice." });
+  }
   const job = applyRazorpayWebhookUpdate(payment, details);
   saveData();
+  rememberRazorpayWebhookEvent(details.eventId);
 
   return json(res, 200, {
     ok: true,
@@ -4778,7 +4853,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "POST" && url.pathname === "/api/payment/webhook") {
     const rawBody = await readRawBody(req);
-    return handlePaymentWebhook(req, res, rawBody, parseJsonBuffer(rawBody));
+    return await handlePaymentWebhook(req, res, rawBody, parseJsonBuffer(rawBody));
   }
 
   const isMultipart = req.headers["content-type"]?.includes("multipart/form-data");
@@ -5754,21 +5829,24 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
       .digest("hex");
 
     if (!secureCompare(expectedSignature, body.razorpay_signature)) {
-      payment.status = "Signature Failed";
-      payment.failedAt = new Date().toISOString();
+      if (payment.status !== "Success") {
+        payment.status = "Signature Failed";
+        payment.failedAt = new Date().toISOString();
+      }
       const modeHint = payment.razorpayMode && payment.razorpayMode !== config.mode
         ? ` Order was created with ${payment.razorpayMode} keys, but the backend is currently using ${config.mode} keys.`
         : "";
       return json(res, 400, { error: `Razorpay payment signature verification failed.${modeHint}` });
     }
 
+    if (payment.status === "Success") return json(res, 200, { payment, job });
     payment.status = "Success";
     payment.razorpayPaymentId = body.razorpay_payment_id;
     payment.razorpaySignature = body.razorpay_signature;
     payment.razorpayMode = payment.razorpayMode || config.mode;
     payment.paidAt = new Date().toISOString();
     job.paymentStatus = "Payment Success";
-    job.printStatus = "In Queue";
+    if (shouldQueueAfterPayment(job)) job.printStatus = "In Queue";
     saveData();
 
     return json(res, 200, { payment, job });
@@ -5851,6 +5929,7 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
   if (req.method === "GET" && url.pathname.startsWith("/api/print/status/")) {
     const job = findJob(url.pathname.split("/").pop());
     if (!job) return json(res, 404, { error: "Job not found" });
+    await reconcileRazorpayQrPayment(job);
     return json(res, 200, { jobId: job.jobId, paymentStatus: job.paymentStatus, printStatus: job.printStatus });
   }
 

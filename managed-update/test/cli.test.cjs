@@ -15,8 +15,8 @@ test('CLI requires one explicit kiosk and HTTPS; local test cannot redirect cred
     ['status', '--kiosk', 'KIOSK-03', '--local-test', '--server', 'https://example.com'],
     ['status', '--kiosk', 'KIOSK-03', '--local-test', '--password', 'secret']
   ]) assert.throws(() => cli.parse(args, {}));
-  assert.equal(cli.parse(['status', '--kiosk', 'kiosk-03', '--local-test'], { KIOSK_UPDATE_SERVER: 'https://example.com' }).server,
-    'http://127.0.0.1:' + require('../../version.json').frontendPort);
+  assert.throws(() => cli.parse(['status', '--kiosk', 'kiosk-03', '--local-test'], { KIOSK_UPDATE_SERVER: 'https://example.com' }), /isolated development workspace/);
+  assert.equal(cli.parse(['status','--kiosk','kiosk-03','--server','https://updates.example.test'],{}).kiosk,'KIOSK-03');
 });
 
 function fixture(t) {
@@ -27,7 +27,7 @@ function fixture(t) {
     files: [{ file: 'resources/app/frontend/responsive.css', from: [null], bytes: Buffer.from('body{}') }], targetKioskIds: ['KIOSK-04'] });
   const file = path.join(dir, 'release.pkrelease');
   fs.writeFileSync(file, JSON.stringify({ manifest: built.manifest, artifact: built.bytes.toString('base64') }));
-  const options = cli.parse(['push', '--local-test', '--kiosk', 'KIOSK-03', '--release', file]);
+  const options = cli.parse(['push', '--server', 'https://updates.example.test', '--kiosk', 'KIOSK-03', '--release', file]);
   const data = { kiosks: [{ kioskId: 'KIOSK-03', managedUpdateEnabled: true, managedUpdateChannel: 'staging', managedVersion: '1.2.19-rc.5' }], releases: [] };
   const calls = [];
   const call = async (server, route, request) => {

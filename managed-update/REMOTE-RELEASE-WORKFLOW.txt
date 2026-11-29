@@ -1,0 +1,41 @@
+FUTURE RELEASES - DEVELOPER HANDOFF
+
+Keep the rc.22 full setup as the first installed baseline. For the next release:
+1. Create an isolated next source version, implement and run regression tests.
+2. Build a complete next installation kit using policy application-v2 and the
+   same trusted updater/runtime as rc.22. Keep the previous kit unchanged.
+3. Create a local release-spec.json (never put keys into source or ZIP):
+   {
+     "previousSetup": "C:/releases/PrintingKiosk-rc22-New-PC-Setup",
+     "nextSetup": "C:/releases/PrintingKiosk-rc23-New-PC-Setup",
+     "privateKeyFile": "C:/secure/production-signing-key.pem",
+     "keyId": "primary",
+     "output": "C:/releases/rc23.pkrelease",
+     "notes": "Describe the customer-visible change"
+   }
+4. python managed-update/release-from-setups.py release-spec.json
+   For an encrypted private key set KIOSK_SIGNING_PASSPHRASE in the signing
+   process environment. The key must match the public key already on kiosks.
+   This tool verifies both kits, hashes changed files, checks allowed paths,
+   signs the artifact and writes .pkrelease. It does not upload or publish.
+5. Super Admin > Kiosk Updates > select .pkrelease > choose a staging/canary
+   kiosk > Publish. Verify installed version and a sample customer transaction,
+   then publish the same file to additional compatible kiosks.
+
+Signing is deliberately outside the web dashboard. The private key is not in
+this package, the backend, or the Mini PC. Restore your existing secure signing
+key to the signing workstation; a different new key cannot update these kiosks.
+
+Delta releases require the previous file hashes. A kiosk that skipped releases
+must receive the intermediate releases in order; pause a newer release while
+catching up older kiosks. Publishing alone is not installation confirmation.
+No broad fleet default: every publication requires explicit target selection.
+Pause stops new update offers, not an update already applying. Startup failure
+automatically restores previous files; otherwise fix forward with a newer signed
+release. Modified local files fail prerequisites rather than being overwritten.
+
+The current limit is 64 MiB per signed update bundle (including base64 content).
+Native DLL/exe dependencies, Electron/Windows/drivers, changes to updater trust,
+and file deletions require separately planned maintenance. The builder rejects
+such changes. Normal application JS/CSS/HTML, OCR/model assets, approved scanner
+and print-agent modules are supported remotely.

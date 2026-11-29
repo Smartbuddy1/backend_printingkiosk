@@ -31,7 +31,7 @@ function prepare(root,state,bundle,manifest) {
   writeJSON(path.join(state,'pending.json'),tx);return tx;
 }
 function validate(tx){
-  if(!/^[a-f0-9-]{36}$/.test(tx.id)||!Array.isArray(tx.rows)||!tx.rows.length||tx.rows.some(r=>!allowedFile(r.file)))throw Error('Invalid recovery journal');
+  if(!/^[a-f0-9-]{36}$/.test(tx.id)||!Array.isArray(tx.rows)||!tx.rows.length||tx.rows.some(r=>!allowedFile(r.file,tx.manifest?.policy)))throw Error('Invalid recovery journal');
 }
 function apply(root,state,tx,afterWrite=()=>{}) {
   validate(tx);const dir=plain(state,tx.id);

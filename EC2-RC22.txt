@@ -1,0 +1,40 @@
+Printing Kiosk rc.22 backend deployment
+
+From your existing backend_printingkiosk checkout, as its service account:
+  git status --short
+  git pull --ff-only origin main
+  npm ci --ignore-scripts
+  npm run test:kiosk-updates
+
+Preserve .env, database, uploads, enrollment and the persistent artifact folder.
+If managed updates are not configured yet, run once:
+  npm run setup:kiosk-updates -- https://api.theaaryatechnologies.com
+For an existing setup, retain its paths and verify its public trust matches
+managed-update/public-keys.json. Never replace an existing signing key blindly.
+
+Restart the existing backend service with its current process manager.
+If using PM2, find its name with pm2 list, then:
+  pm2 restart <existing-backend-process-name> --update-env
+If using systemd, restart its existing named unit instead. Do not start a second
+backend. Frontend Nginx restart does not restart this Node backend.
+
+Verify:
+  curl -fsS https://api.theaaryatechnologies.com/api/health
+  curl -fsS https://api.theaaryatechnologies.com/api/kiosk/managed-update/capabilities
+The capabilities response must include application-v2. The Super Admin
+capabilities/upload routes must require a Super Admin login.
+
+The authenticated /api/super-admin/managed-update/artifacts upload needs a proxy
+body limit of at least 90 MB (for example client_max_body_size 100m in its existing
+location) and suitable timeout. Retain the existing proxy/auth routing. Artifact
+GET /api/kiosk/managed-update/artifacts/ must reach this backend, not an SPA page.
+After Nginx configuration changes:
+  sudo nginx -t && sudo systemctl restart nginx
+
+Deploy frontend main and run its npm run build:production. Then install one NEW
+Mini PC using rc.22, verify enrollment/check-in and perform physical acceptance.
+No existing kiosk update is published by this deployment.
+Future releases are built/signed outside Super Admin and uploaded as .pkrelease.
+See managed-update/REMOTE-RELEASE-WORKFLOW.txt. Private keys never go into Git,
+the backend dashboard or installation ZIPs. App updates defer while busy and
+roll back failed startup; Windows/drivers/runtime maintenance is separate.

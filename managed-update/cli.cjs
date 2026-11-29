@@ -39,7 +39,15 @@ function parse(argv, env = process.env) {
   if (command !== 'push' && options['--release']) throw Error('--release is only for push.');
   const local = Boolean(options['--local-test']);
   if (local && options['--server']) throw Error('--local-test cannot be combined with --server.');
-  const server = local ? 'http://127.0.0.1:' + require('../version.json').frontendPort : (options['--server'] || env.KIOSK_UPDATE_SERVER);
+  let localPort;
+  if (local) {
+    const versionFile = require('node:path').join(__dirname, '../version.json');
+    if (!fs.existsSync(versionFile)) throw Error('--local-test requires an isolated development workspace; use --server for a deployed backend.');
+    const version = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
+    if (version.channel !== 'local-development' || !Number.isInteger(version.frontendPort) || version.frontendPort < 1 || version.frontendPort > 65535) throw Error('--local-test requires an isolated development workspace with a valid preview port.');
+    localPort = version.frontendPort;
+  }
+  const server = local ? 'http://127.0.0.1:' + localPort : (options['--server'] || env.KIOSK_UPDATE_SERVER);
   if (!server) throw Error('Set --server https://<backend>, or use --local-test.');
   const u = new URL(server);
   if ((!local && u.protocol !== 'https:') || u.username || u.password || u.search || u.hash || u.pathname !== '/') throw Error('Server must be a plain HTTPS origin; HTTP is only available with --local-test.');

@@ -2,12 +2,13 @@
 // Offline signing/build tool. It never uploads, publishes or starts a kiosk.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const p=require('./protocol.cjs');
-function build({version,channel,downloadUrl,backend,keyId='primary',privateKey,files,targetKioskIds,notes=''}){
+function build({version,channel,downloadUrl,backend,keyId='primary',privateKey,files,targetKioskIds,notes='',policy}){
   if(!targetKioskIds?.length)throw Error('Explicit target kiosk IDs required');
   const bundle={format:p.FORMAT,version,files:files.map(f=>({file:f.file,from:f.from,sha256:p.sha(f.bytes),data:f.bytes.toString('base64')}))};
   const bytes=Buffer.from(JSON.stringify(bundle));
   if(backend)downloadUrl=backend+'/api/kiosk/managed-update/artifacts/'+p.sha(bytes)+'.pkupdate';
   const manifest={format:p.FORMAT,version,channel,downloadUrl,sha256:p.sha(bytes),sizeBytes:bytes.length,signingKeyId:keyId,signatureAlgorithm:'RSA-SHA256',targetKioskIds,rolloutPercentage:0,active:false,mandatory:false,notes};
+  if(policy)manifest.policy=policy;
   manifest.signature=crypto.sign('RSA-SHA256',p.signedBytes(manifest),privateKey).toString('base64');
   p.verifyBundle(bytes,manifest,{[keyId]:crypto.createPublicKey(privateKey).export({type:'spki',format:'pem'})});
   return {manifest,bytes};

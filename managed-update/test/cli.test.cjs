@@ -15,8 +15,36 @@ test('CLI requires one explicit kiosk and HTTPS; local test cannot redirect cred
     ['status', '--kiosk', 'KIOSK-03', '--local-test', '--server', 'https://example.com'],
     ['status', '--kiosk', 'KIOSK-03', '--local-test', '--password', 'secret']
   ]) assert.throws(() => cli.parse(args, {}));
-  assert.throws(() => cli.parse(['status', '--kiosk', 'kiosk-03', '--local-test'], { KIOSK_UPDATE_SERVER: 'https://example.com' }), /isolated development workspace/);
   assert.equal(cli.parse(['status','--kiosk','kiosk-03','--server','https://updates.example.test'],{}).kiosk,'KIOSK-03');
+});
+
+test('local-test validates workspace metadata independently of checkout contents', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiosk-cli-metadata-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const managed = path.join(dir, 'managed-update');
+  fs.mkdirSync(managed);
+  for (const name of ['cli.cjs', 'protocol.cjs']) {
+    fs.copyFileSync(path.join(__dirname, '..', name), path.join(managed, name));
+  }
+  const isolated = require(path.join(managed, 'cli.cjs'));
+  const args = ['status', '--kiosk', 'kiosk-03', '--local-test'];
+  const env = { KIOSK_UPDATE_SERVER: 'https://example.com' };
+  assert.throws(() => isolated.parse(args, env), /isolated development workspace/);
+  const metadata = path.join(dir, 'version.json');
+  for (const value of [
+    { channel: 'production', frontendPort: 15190 },
+    { channel: 'local-development', frontendPort: 0 },
+    { channel: 'local-development', frontendPort: 65536 },
+    { channel: 'local-development', frontendPort: '15190' }
+  ]) {
+    fs.writeFileSync(metadata, JSON.stringify(value));
+    assert.throws(() => isolated.parse(args, env), /isolated development workspace/);
+  }
+  fs.writeFileSync(metadata, JSON.stringify({ channel: 'local-development', frontendPort: 15190 }));
+  const parsed = isolated.parse(args, env);
+  assert.equal(parsed.server, 'http://127.0.0.1:15190');
+  assert.equal(parsed.local, true);
+  assert.equal(parsed.kiosk, 'KIOSK-03');
 });
 
 function fixture(t) {

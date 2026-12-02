@@ -17,7 +17,7 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 3072 });
   fs.writeFileSync(path.join(dir, 'keys.json'), JSON.stringify({ primary: pair.publicKey.export({ type: 'spki', format: 'pem' }) }));
   const newPair=crypto.generateKeyPairSync('rsa',{modulusLength:3072});
-  fs.writeFileSync(path.join(dir,'managed-update/new-install-keys.json'),JSON.stringify({newpc:newPair.publicKey.export({type:'spki',format:'pem'})}));
+  fs.writeFileSync(path.join(dir,'managed-update/new-install-keys.json'),JSON.stringify({newpc:newPair.publicKey.export({type:'spki',format:'pem'}),'recovery-20261202-rc26':newPair.publicKey.export({type:'spki',format:'pem'})}));
   fs.writeFileSync(path.join(dir, 'start.cjs'), `
     const net=require('node:net');
     net.Socket.prototype.connect=function(){throw Error('Test blocks all outbound network');};
@@ -173,4 +173,28 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   await stop();await start();
   assert.equal((await req(freshRoute,undefined,freshAuth)).data.manifest.signingKeyId,'newpc','Registration survives restart');
   assert.equal((await req(route,undefined,auth)).data.manifest,null,'Old kiosk remains on its paused original release');
+  // Actual exported API: restore only the user's named old-key kiosk on its original device.
+  const recoveryId='KIOSK-03';
+  assert.equal((await req('/api/super-admin/kiosks',{kioskId:recoveryId,name:'Recovery fixture',projectId,setupCode},admin)).status,201);
+  assert.equal((await req('/api/kiosk/setup/activate',{kioskId:recoveryId,setupCode,deviceId})).status,200);
+  const recoveryIdentity={kioskId:recoveryId,deviceId,channel:'production',policy:'application-v2'};
+  const legacyEnroll=await req('/api/kiosk/managed-update/enroll',{...recoveryIdentity,setupCode});assert.equal(legacyEnroll.status,200);
+  const legacyAuth={'x-kiosk-update-token':legacyEnroll.data.token};
+  assert.equal((await req('/api/kiosk/managed-update/status',{...recoveryIdentity,currentVersion:'1.2.20-rc.23',status:'current'},legacyAuth)).status,200);
+  const recoveryBody={...recoveryIdentity,setupCode,signingKeyIds:['recovery-20261202-rc26'],trustRecovery:'kiosk03-rc23-to-rc26'};
+  assert.equal((await req('/api/kiosk/managed-update/enroll',{...recoveryBody,deviceId:'b'.repeat(64)})).status,409);
+  assert.equal((await req('/api/kiosk/managed-update/enroll',{...recoveryBody,setupCode:'WRONG'})).status,403);
+  const beforeRecovery=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.kiosks.find(k=>k.kioskId===recoveryId);
+  const recoveryResult=await req('/api/kiosk/managed-update/enroll',recoveryBody);
+  assert.equal(recoveryResult.status,200,JSON.stringify(recoveryResult.data));
+  const recovered=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.kiosks.find(k=>k.kioskId===recoveryId);
+  for(const field of ['activationDeviceId','activatedAt','projectId','setupCode'])assert.deepEqual(recovered[field],beforeRecovery[field]);
+  assert.deepEqual(recovered.managedUpdateSigningKeyIds,['recovery-20261202-rc26']);assert.ok(recovered.managedUpdateTrustRecovery.at);
+  const recoveryRoute='/api/kiosk/managed-update/check?'+new URLSearchParams({...recoveryIdentity,currentVersion:'1.2.20-rc.27'});
+  assert.equal((await req(recoveryRoute,undefined,legacyAuth)).status,403,'Old updater token is revoked for this device only');
+  const recoveryAuth={'x-kiosk-update-token':recoveryResult.data.token};
+  assert.equal((await req(recoveryRoute,undefined,recoveryAuth)).status,200);
+  await stop();await start();
+  assert.equal((await req(recoveryRoute,undefined,recoveryAuth)).status,200,'Recovery persists across restart');
+
 });

@@ -29,7 +29,7 @@ async function handle(req,res,url,body,{db,validateSetup,validateDevice,save,jso
   // Caller has already required a Super Admin session for this prefix.
   if(req.method==='GET'&&['/api/super-admin/managed-update/capabilities','/api/kiosk/managed-update/capabilities'].includes(url.pathname)){
     let signingKeyFingerprints={};try{signingKeyFingerprints=keyPolicy.fingerprints(keys());}catch{}
-    return send(200,{format:protocol.FORMAT,policies:[protocol.POLICY],maxBundleBytes:protocol.LIMIT,features:['signing-key-registration-v1'],signingKeyIds:Object.keys(signingKeyFingerprints),signingKeyFingerprints});
+    return send(200,{format:protocol.FORMAT,policies:[protocol.POLICY],maxBundleBytes:protocol.LIMIT,features:['signing-key-registration-v1','kiosk03-trust-recovery-v1'],signingKeyIds:Object.keys(signingKeyFingerprints),signingKeyFingerprints});
   }
   if(req.method==='POST'&&url.pathname==='/api/super-admin/managed-update/artifacts'){
     try{artifacts.store(body.manifest,body.artifact,keys());return send(201,{ok:true,sha256:body.manifest.sha256});}catch(error){return send(400,{error:error.message});}
@@ -44,9 +44,16 @@ async function handle(req,res,url,body,{db,validateSetup,validateDevice,save,jso
     let signingKeyIds,availableKeys;
     try{availableKeys=keys();}catch(error){return send(503,{error:error.message});}
     try{signingKeyIds=keyPolicy.enrollmentKeys(body,device.kiosk,availableKeys);}catch(error){return send(400,{error:error.message});}
+    const recovering=keyPolicy.recoveryAllowed(body,device.kiosk);
+    if(recovering){
+      const unsafe=(db.jobs||[]).some(j=>j.kioskId===device.kioskId &&
+        (j.printStatus==='Printing'||(j.paymentStatus==='Payment Success'&&!['Completed','Cancelled','Refunded'].includes(j.printStatus))));
+      if(unsafe)return send(409,{error:'KIOSK-03 has an active or unresolved paid print job. Resolve it before trust recovery; no records changed.'});
+    }
     const token=crypto.randomBytes(32).toString('hex'),old={...device.kiosk};
     Object.assign(device.kiosk,{managedUpdateTokenHash:digest(token),managedUpdateChannel:body.channel,managedUpdateEnabled:true,managedUpdateEnrolledAt:new Date().toISOString(),managedUpdatePolicy:body.policy||''});
     if(signingKeyIds)device.kiosk.managedUpdateSigningKeyIds=signingKeyIds;
+    if(recovering)device.kiosk.managedUpdateTrustRecovery={id:'kiosk03-rc23-to-rc26',at:new Date().toISOString(),from:['primary'],to:signingKeyIds,previousVersion:old.managedVersion};
     if(!(await save(device.kiosk))?.ok){Object.keys(device.kiosk).forEach(k=>delete device.kiosk[k]);Object.assign(device.kiosk,old);return send(502,{error:'Could not save updater enrollment'});}
     return send(200,{ok:true,kioskId:device.kioskId,token,channel:body.channel,policy:body.policy||'',...(signingKeyIds?{signingKeyIds}:{} )});
   }

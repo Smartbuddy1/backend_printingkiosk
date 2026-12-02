@@ -19,7 +19,9 @@ function loadKeys(){
   if(!file)throw Error('Managed update public keys are not configured on this server');
   const existing=validateKeys(JSON.parse(fs.readFileSync(file,'utf8')));
   const addition=path.join(__dirname,'new-install-keys.json');
-  return fs.existsSync(addition)?mergeKeys(existing,JSON.parse(fs.readFileSync(addition,'utf8'))):existing;
+  const legacy=path.join(__dirname,'legacy-install-keys.json');
+  const prior=fs.existsSync(legacy)?mergeKeys(existing,JSON.parse(fs.readFileSync(legacy,'utf8'))):existing;
+  return fs.existsSync(addition)?mergeKeys(prior,JSON.parse(fs.readFileSync(addition,'utf8'))):prior;
 }
 function installedKeyIds(kiosk){
   return Array.isArray(kiosk.managedUpdateSigningKeyIds)?kiosk.managedUpdateSigningKeyIds:['primary'];
@@ -28,12 +30,20 @@ function fingerprints(keys){return Object.fromEntries(Object.entries(keys).map((
 function supports(release,kiosk){
   return !(kiosk.kioskId==='KIOSK-01'&&release.signingKeyId!=='primary') && installedKeyIds(kiosk).includes(release.signingKeyId);
 }
+function recoveryAllowed(body,kiosk){
+  return body.trustRecovery==='kiosk03-rc23-to-rc26' && kiosk.kioskId==='KIOSK-03'
+    && !kiosk.managedUpdateTrustRecovery && kiosk.managedVersion==='1.2.20-rc.23'
+    && kiosk.managedUpdatePolicy==='application-v2' && body.policy==='application-v2'
+    && kiosk.managedUpdateChannel==='production' && body.channel==='production'
+    && JSON.stringify(installedKeyIds(kiosk))==='["primary"]'
+    && JSON.stringify(body.signingKeyIds)==='["recovery-20261202-rc26"]';
+}
 function enrollmentKeys(body,kiosk,keys){
   if(body.signingKeyIds===undefined)return undefined; // Older installers retain their existing behavior.
   const ids=body.signingKeyIds;
   if(!Array.isArray(ids)||!ids.length||ids.length>8||new Set(ids).size!==ids.length||ids.some(id=>typeof id!=='string'||!Object.hasOwn(keys,id)))throw Error('Installer signing keys are not supported by this backend');
   if(kiosk.kioskId==='KIOSK-01')throw Error('KIOSK-01 is excluded from new setup enrollment');
-  if((kiosk.managedUpdateEnabled||kiosk.managedUpdateEnrolledAt||kiosk.managedVersion)&&JSON.stringify([...installedKeyIds(kiosk)].sort())!==JSON.stringify([...ids].sort()))throw Error('Existing kiosk trust cannot be changed by enrollment. Use a new kiosk ID.');
+  if((kiosk.managedUpdateEnabled||kiosk.managedUpdateEnrolledAt||kiosk.managedVersion)&&JSON.stringify([...installedKeyIds(kiosk)].sort())!==JSON.stringify([...ids].sort())&&!recoveryAllowed(body,kiosk))throw Error('Existing kiosk trust cannot be changed by enrollment. Use a new kiosk ID.');
   return [...ids].sort();
 }
-module.exports={validateKeys,mergeKeys,loadKeys,installedKeyIds,supports,enrollmentKeys,fingerprints};
+module.exports={validateKeys,mergeKeys,loadKeys,installedKeyIds,supports,enrollmentKeys,fingerprints,recoveryAllowed};

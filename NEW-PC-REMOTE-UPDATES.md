@@ -1,90 +1,43 @@
-# New Mini PC installation and future remote updates
+# KIOSK-03 recovery and new PCs - rc27
 
-This delivery is for new PCs only. The previous signing key belonged to removed
-dev.1; the locally available older release key does not match rc.22/rc.23 trust.
-The new key is stored with restricted permissions under
-`%LOCALAPPDATA%/PrintingKiosk/release-signing/`, outside source workspaces and
-cleanup targets. Keep an encrypted off-device backup of that directory. Never
-publish its private key or copy it to EC2. Losing it requires another planned
-trust setup; public keys cannot reconstruct it.
+1. EC2 Printing Kiosk backend only: git pull --ff-only, npm ci --omit=dev,
+   sudo systemctl restart printing-kiosk-backend.service,
+   npm run check:new-kiosk-updates. Require ready=true.
+   Do not restart other PM2 projects or DigiLocker. Finish kiosk jobs before restart.
+2. Extract PrintingKiosk-rc27-Full-Setup.zip on the same PC and run SETUP.bat.
+   Local installation must be absent. KIOSK-03's prior rc23 primary trust can be
+   recovered only on its backend-verified original device with the setup code.
+3. When prompted, type RECOVER KIOSK-03 after confirming customer jobs are finished.
+   Only updater trust/token change. Activation, ID, settings, project and payment
+   history remain. Active printing or unresolved paid jobs block recovery.
+4. Verify start, reboot, printer, scanner and a supervised payment/print flow.
 
-## Operator workflow
+New unique IDs enroll normally. KIOSK-01 and every other older enrollment remain
+excluded. Recovery is a one-time audited transition for KIOSK-03 from rc23/primary
+production/application-v2 to recovery-20261202-rc26. Same-key retries are allowed.
+Wrong device/code, a different previous version, unsupported key or incomplete
+binding are refused. Do not reset/delete records to bypass these checks.
 
-Deploy the reviewed backend commit in `Smartbuddy1/backend_printingkiosk` using
-the existing service account and checkout. Preserve `.env`, database, uploads,
-artifact storage and all other projects on the instance.
+The old missing signing key is NOT recovered. A distinct replacement has been
+created with a verified local backup, outside all kiosk uninstall directories.
+Only public keys go to EC2/installers. Private files never go to Git or chat.
+Keep an additional secure off-device backup; both current copies are on C:.
 
-```sh
-git status --short
-git pull --ff-only origin main
-npm run test:kiosk-updates
-```
+Future remote updates: generate the next full ZIP and signed .pkrelease using the
+protected signer. Upload .pkrelease in Super Admin > Kiosk Updates; select only
+compatible enrolled devices and publish. Verify reported installed version after
+idle apply. Existing old-key kiosks cannot receive these releases automatically.
 
-If the working tree is modified or pull diverges, stop and preserve the changes;
-do not reset or clean. No dependencies or database migrations are added. Do not
-run the old `setup:kiosk-updates` command to reset configuration. Only additive
-public verification keys and compatibility checks are deployed.
+Optional remote acceptance: install rc26 on a spare NEW test ID, then publish the
+included rc27 .pkrelease only to that test kiosk. This is a version-only update;
+startup/printing still require real-device acceptance. Direct installs use rc27.
 
-After staging validation, reload ONLY the existing Printing Kiosk backend using
-its current process manager during an idle maintenance window. Finish active
-payment/print jobs first. Do not run `pm2 restart all`, reboot EC2, or change
-other projects. `git pull` alone does not guarantee a running Node process has
-loaded new code. Then run:
+Recovery retry after interrupted setup uses the same ID/code; it does not repeat
+activation or erase records. Partial installed folders require review. Uninstall
+preserves cloud records and refuses deletion if historical signing material exists.
 
-```sh
-npm run check:new-kiosk-updates
-```
-
-It must report `ready: true` and the new key ID. This is a public read-only
-capability check, not proof of payment/printing health. The frontend repository
-`Smartbuddy1/frontend_printingkiosk` contains the matching dashboard eligibility
-filter. Deploy it through the site's existing process; backend enforcement is
-effective even with the previous dashboard.
-
-Install the latest complete rc.24.1 setup on a NEW Mini PC with a unique new kiosk
-ID. Setup refuses an existing installation and checks backend key fingerprints
-before enrollment/startup. KIOSK-01 is excluded. No existing identity, payment,
-service assignment, enrollment, stored key or token is reset by the backend code.
-
-For a first real-device update acceptance test, install rc.24 on one NEW TEST PC,
-then upload `PrintingKiosk-rc24.1-Full-Setup.pkrelease` in Super Admin > Kiosk
-Updates, select only that kiosk, and Publish. rc.24.1 only bumps the application
-version; customer behavior is unchanged. Verify busy-job deferral, idle apply,
-installed version, reboot, printing/scanning/payment, and failed-start rollback
-in the separately configured test environment. Automated fixtures do not certify
-physical hardware or live payments. Neither package updates rc.22/rc.23 trust.
-
-Future routine updates: upload the developer's `.pkrelease`, select compatible
-new kiosks, Publish, then confirm Installed version. Offline kiosks wait. Pause
-stops new offers but does not undo an update already applying. Startup failure
-rolls back locally; other corrections use a newer signed release.
-
-## Developer handoff
-
-The initial new-PC trust remains unchanged in future kits. Build a reviewed full
-installer first, then run:
-
-```powershell
-python managed-update/build-handoff.py "previous-full-setup.zip" "next-full-setup.zip"
-```
-
-The builder reads the complete ZIPs without leaving extracted copies, discovers
-the protected signing key automatically, validates trust, hashes and allowed
-paths, and places a signed `.pkrelease` beside the new full setup with a checksum.
-No key path is needed from the operator. A first new trust baseline needs a full
-setup; the builder deliberately rejects cross-key, runtime and driver changes.
-The rc.24 -> rc.24.1 artifact demonstrates the real signing path using that key.
-Hand off both the complete installer and `.pkrelease`; do not publish as a build
-side effect. Signature checks and exact prior-file prerequisites remain mandatory.
-
-## Recovery
-
-Before backend deployment retain the prior Git commit. If the new functionality
-fails before any new-PC enrollment, restore the prior backend commit and reload
-only that service in an idle window. Keep all data and artifacts. After new-PC
-enrollment, preserve the additive key-aware backend while investigating; reverting
-key filtering would make future new-device updates unavailable. Existing kiosks
-still use their original trust and are never selected for new-key releases.
-
-This Git publication is not live deployment. No live restart, payment, enrollment
-or Mini PC installation is performed by the local build or tests.
+Rollback: before enrollment, backend Git can return to its prior commit and the
+kiosk remains unchanged. After recovery, preserve its new key/audit fields and
+use a compatible recovery-key installer. Do not revert its database or trust to
+primary; contact support before any post-recovery rollback. No live enrollment or
+production service restart was performed by the developer build.

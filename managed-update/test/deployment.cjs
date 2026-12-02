@@ -11,11 +11,13 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiosk-deploy-test-'));
   fs.mkdirSync(path.join(dir, 'managed-update'));
   for (const name of ['server.js', 'rds-store.js', 'scanner.cjs']) fs.copyFileSync(path.join(root, name), path.join(dir, name));
-  for (const name of ['backend.cjs', 'protocol.cjs', 'artifacts.cjs', 'transaction.cjs']) fs.copyFileSync(path.join(root, 'managed-update', name), path.join(dir, 'managed-update', name));
+  for (const name of ['backend.cjs', 'protocol.cjs', 'artifacts.cjs', 'transaction.cjs', 'key-policy.cjs']) fs.copyFileSync(path.join(root, 'managed-update', name), path.join(dir, 'managed-update', name));
   // .env loading is disabled only in the disposable fixture, never in shipped source.
   fs.writeFileSync(path.join(dir, 'load-env.js'), 'exports.loadEnv = () => ({});');
   const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 3072 });
   fs.writeFileSync(path.join(dir, 'keys.json'), JSON.stringify({ primary: pair.publicKey.export({ type: 'spki', format: 'pem' }) }));
+  const newPair=crypto.generateKeyPairSync('rsa',{modulusLength:3072});
+  fs.writeFileSync(path.join(dir,'managed-update/new-install-keys.json'),JSON.stringify({newpc:newPair.publicKey.export({type:'spki',format:'pem'})}));
   fs.writeFileSync(path.join(dir, 'start.cjs'), `
     const net=require('node:net');
     net.Socket.prototype.connect=function(){throw Error('Test blocks all outbound network');};
@@ -148,4 +150,27 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   assert.equal(persisted.managedUpdatePolicy,policy);
   assert.equal((await req('/api/super-admin/releases/FUTURE-FIXTURE',{active:false},admin,'PATCH')).status,200);
   assert.equal((await req(futureRoute,undefined,futureAuth)).data.manifest,null);
+  const original=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.kiosks.find(k=>k.kioskId===ids[0]);
+  assert.equal((await req('/api/kiosk/managed-update/enroll',{...identity,setupCode,policy:'application-v2',signingKeyIds:['newpc']})).status,400,'Existing trust must not migrate');
+  assert.deepEqual((await req('/api/super-admin/snapshot',undefined,admin)).data.data.kiosks.find(k=>k.kioskId===ids[0]),original);
+  const freshId='NEWPC-KEY-FIXTURE';
+  assert.equal((await req('/api/super-admin/kiosks',{kioskId:freshId,name:'New PC fixture',projectId,setupCode},admin)).status,201);
+  assert.equal((await req('/api/kiosk/setup/activate',{kioskId:freshId,setupCode,deviceId})).status,200);
+  const freshIdentity={kioskId:freshId,deviceId,channel:'staging',policy:'application-v2'};
+  const capabilities=await req('/api/kiosk/managed-update/capabilities');
+  assert.ok(capabilities.data.signingKeyIds.includes('primary'));assert.ok(capabilities.data.signingKeyIds.includes('newpc'));
+  assert.equal(capabilities.data.signingKeyFingerprints.newpc,crypto.createHash('sha256').update(newPair.publicKey.export({type:'spki',format:'der'})).digest('hex'));
+  assert.equal((await req('/api/super-admin/managed-update/capabilities')).status,401);
+  const freshEnroll=await req('/api/kiosk/managed-update/enroll',{...freshIdentity,setupCode,signingKeyIds:['newpc']});
+  assert.equal(freshEnroll.status,200);assert.deepEqual(freshEnroll.data.signingKeyIds,['newpc']);
+  const freshAuth={'x-kiosk-update-token':freshEnroll.data.token};
+  const next=build({version:'1.2.20-rc.24.1',channel:'staging',backend:'https://updates.example.test',privateKey:newPair.privateKey,keyId:'newpc',policy:'application-v2',files:[{file:'resources/app/package.json',from:[null],bytes:Buffer.from(JSON.stringify({version:'1.2.20-rc.24.1',main:'electron/main.js'}))}],targetKioskIds:[freshId]});
+  assert.equal((await req('/api/super-admin/managed-update/artifacts',{manifest:next.manifest,artifact:next.bytes.toString('base64')},admin)).status,201);
+  assert.equal((await req('/api/super-admin/releases',{...next.manifest,releaseId:'NEW-WRONG-TARGET',active:true,targetKioskIds:[ids[0]]},admin)).status,400);
+  assert.equal((await req('/api/super-admin/releases',{...next.manifest,releaseId:'NEW-TEST-RELEASE',active:true},admin)).status,201);
+  const freshRoute='/api/kiosk/managed-update/check?'+new URLSearchParams({...freshIdentity,currentVersion:'1.2.20-rc.24'});
+  assert.equal((await req(freshRoute,undefined,freshAuth)).data.manifest.version,'1.2.20-rc.24.1');
+  await stop();await start();
+  assert.equal((await req(freshRoute,undefined,freshAuth)).data.manifest.signingKeyId,'newpc','Registration survives restart');
+  assert.equal((await req(route,undefined,auth)).data.manifest,null,'Old kiosk remains on its paused original release');
 });

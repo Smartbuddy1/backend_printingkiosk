@@ -11,7 +11,7 @@ test('payment API regression: exact deployed server, mocked provider, no network
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiosk-deploy-test-'));
   fs.mkdirSync(path.join(dir, 'managed-update'));
   for (const name of ['server.js', 'rds-store.js', 'scanner.cjs']) fs.copyFileSync(path.join(root, name), path.join(dir, name));
-  for (const name of ['backend.cjs', 'protocol.cjs', 'artifacts.cjs', 'transaction.cjs']) fs.copyFileSync(path.join(root, 'managed-update', name), path.join(dir, 'managed-update', name));
+  for (const name of ['backend.cjs', 'protocol.cjs', 'artifacts.cjs', 'transaction.cjs', 'key-policy.cjs']) fs.copyFileSync(path.join(root, 'managed-update', name), path.join(dir, 'managed-update', name));
   // .env loading is disabled only in the disposable fixture, never in shipped source.
   fs.writeFileSync(path.join(dir, 'load-env.js'), 'exports.loadEnv = () => ({});');
   const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 3072 });

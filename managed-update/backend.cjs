@@ -46,8 +46,15 @@ async function handle(req,res,url,body,{db,validateSetup,validateDevice,save,jso
     try{signingKeyIds=keyPolicy.enrollmentKeys(body,device.kiosk,availableKeys);}catch(error){return send(400,{error:error.message});}
     const recovering=keyPolicy.recoveryAllowed(body,device.kiosk);
     if(recovering){
+      // Free-print approval also uses Payment Success. A terminal free failure
+      // is not an unpaid customer obligation; require zero amount AND no linked
+      // payment record, rather than trusting its display label alone.
+      const freeFailure=j=>j.printStatus==='Free Print Failed' &&
+        typeof j.jobId==='string' && j.jobId.length>0 &&
+        (typeof j.amount==='number'||(typeof j.amount==='string'&&j.amount.trim()!=='')) && Number(j.amount)===0 &&
+        Array.isArray(db.payments) && !db.payments.some(p=>p.jobId===j.jobId);
       const unsafe=(db.jobs||[]).some(j=>j.kioskId===device.kioskId &&
-        (j.printStatus==='Printing'||(j.paymentStatus==='Payment Success'&&!['Completed','Cancelled','Refunded'].includes(j.printStatus))));
+        (j.printStatus==='Printing'||(j.paymentStatus==='Payment Success'&&!['Completed','Cancelled','Refunded'].includes(j.printStatus)&&!freeFailure(j))));
       if(unsafe)return send(409,{error:'KIOSK-03 has an active or unresolved paid print job. Resolve it before trust recovery; no records changed.'});
     }
     const token=crypto.randomBytes(32).toString('hex'),old={...device.kiosk};

@@ -137,3 +137,15 @@ test("kiosk policy fails closed on unavailable or mismatched backend configurati
   for(const request of [async()=>{throw new Error("offline");},async()=>new Response("bad",{status:500}),async()=>new Response("invalid json")])await assert.rejects(requireKioskEnabled(config,"KIOSK-ON",request),e=>e.code==="DIGILOCKER_KIOSK_UNAVAILABLE");
   for(const kiosk of [null,{kioskId:"OTHER",customerSettings:{digilocker:true}},{kioskId:"KIOSK-ON"},{kioskId:"KIOSK-ON",customerSettings:{digilocker:"true"}}])await assert.rejects(requireKioskEnabled(config,"KIOSK-ON",async()=>new Response(JSON.stringify({kiosk}))),e=>e.code==="DIGILOCKER_KIOSK_DISABLED");
 });
+
+
+test("read-only provider health is available to the configured frontend without creating a session",async t=>{
+  for(const enabled of [false,true]) {
+    const s=await setup(t,enabled);
+    const r=await s.request("/api/digilocker/health",{headers:{Origin:origin}});
+    assert.equal(r.status,200);assert.equal(r.json().ready,enabled);
+    assert.equal(r.headers["access-control-allow-origin"],origin);
+    assert.equal(s.app.store.items.size,0);assert.equal(s.audit.tokens,0);
+    assert.equal((await s.request("/api/digilocker/health",{headers:{Origin:"https://untrusted.example"}})).status,403);
+  }
+});

@@ -17,7 +17,12 @@ async function requireKioskEnabled(config, kioskId, request = fetch) {
     const bytes = await boundedBytes(response, 2 * 1024 * 1024);
     try { data = JSON.parse(bytes.toString("utf8")); } finally { bytes.fill(0); }
   } catch { throw new Failure("DIGILOCKER_KIOSK_UNAVAILABLE", 503); }
-  if (data?.kiosk?.kioskId !== kioskId || data.kiosk.customerSettings?.digilocker !== true) {
+  // The backend has already filtered services for this kiosk. Assignment is the
+  // authority; the old checkbox is only a compatibility fallback for old APIs.
+  const assigned = Array.isArray(data?.services)
+    ? data.services.some(service => service?.mode === "digilocker" && service.enabled !== false)
+    : !Object.hasOwn(data || {}, "services") && data?.kiosk?.customerSettings?.digilocker === true;
+  if (data?.kiosk?.kioskId !== kioskId || !assigned) {
     throw new Failure("DIGILOCKER_KIOSK_DISABLED", 403);
   }
   return kioskId;

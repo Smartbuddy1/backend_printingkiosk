@@ -130,7 +130,7 @@ function createService(config, options = {}) {
           res.setHeader("Access-Control-Allow-Headers","Content-Type,X-Kiosk-Secret,X-Digilocker-Kiosk-Key");
           if (req.method === "OPTIONS") {kioskOrigin(req);return send(res,204,"text/plain","");}
         }
-        if (req.method === "GET" && url.pathname === "/digilocker/health") return json(res,200,{service:"printing-kiosk-digilocker",mode:"live",ready:config.enabled,callback:config.redirectUri});
+        if (req.method === "GET" && ["/digilocker/health", "/api/digilocker/health"].includes(url.pathname)) return json(res,200,{service:"printing-kiosk-digilocker",mode:"live",ready:config.enabled,callback:config.redirectUri});
         if (req.method === "GET" && url.pathname === "/digilocker/callback" && !url.search) return callbackInfo(res);
         if (!config.enabled) {
           if (url.pathname === "/digilocker/callback") return callbackInfo(res,503);

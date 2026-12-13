@@ -722,6 +722,14 @@ function defaultKiosk() {
   };
 }
 
+function normalizeSupportPhone(value) {
+  if (typeof value !== "string" || value.length > 32) return "";
+  const number = value.trim().replace(/[ ()-]/g, "");
+  if (/^\d{10}$/.test(number)) return "+91 " + number;
+  if (!/^\+[1-9]\d{7,14}$/.test(number)) return "";
+  return number.replace(/^\+91(\d{10})$/, "+91 $1");
+}
+
 function normalizeConfigMeta(config = {}, fallbackUpdatedAt = "") {
   const fallbackTime = Date.parse(fallbackUpdatedAt || "") || Date.now();
   const version = Number(config.version || config.servicesVersion || fallbackTime);
@@ -730,6 +738,7 @@ function normalizeConfigMeta(config = {}, fallbackUpdatedAt = "") {
   return {
     version: Number.isFinite(version) && version > 0 ? version : fallbackTime,
     updatedAt,
+    supportPhone: normalizeSupportPhone(config.supportPhone) || "+91 9359604384",
     reason: String(config.reason || "initial").trim()
   };
 }
@@ -737,6 +746,7 @@ function normalizeConfigMeta(config = {}, fallbackUpdatedAt = "") {
 function touchConfig(reason = "config-updated") {
   const now = new Date();
   db.config = {
+    ...db.config,
     version: Math.max(Number(db.config?.version || 0) + 1, now.getTime()),
     updatedAt: now.toISOString(),
     reason
@@ -5939,6 +5949,20 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
 
     if (req.method === "GET" && resource === "snapshot") {
       return json(res, 200, superAdminSnapshot());
+    }
+
+    if (resource === "support-phone" && pathParts.length === 3) {
+      if (req.method !== "PUT") return json(res, 405, { error: "Use PUT to update the support number." });
+      const phone = normalizeSupportPhone(body?.supportPhone);
+      if (!phone) return json(res, 400, { error: "Enter a 10-digit Indian number or an international number starting with +." });
+      return withServiceWrite(req, res, body, async () => {
+        if (db.config.supportPhone !== phone) {
+          touchConfig("support-phone-updated");
+          db.config.supportPhone = phone;
+          if (!(await saveData())?.ok) return json(res, 502, { error: "The support number could not be saved." });
+        }
+        return json(res, 200, { config: db.config });
+      });
     }
 
     if (resource === "kiosk-pricing") {

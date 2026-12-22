@@ -122,6 +122,48 @@ test('payment API regression: exported release server, mocked provider, no netwo
     return {status:response.status,data:await response.json()};
   };
   const snapshotPayment=async c=>(await req('/api/super-admin/snapshot',undefined,admin)).data.data.payments.find(p=>p.paymentId===c.payment.paymentId);
+  await t.test('legacy activation, updater token, service settings and paid jobs survive restart without re-enrollment',async()=>{
+    const kioskId=ids[0], identity={kioskId,deviceId,channel:'production',policy:'application-v2'};
+    const enrollment=await req('/api/kiosk/managed-update/enroll',{...identity,setupCode,signingKeyIds:['primary']});
+    assert.equal(enrollment.status,200);
+    const updater={'x-kiosk-update-token':enrollment.data.token};
+    const check='/api/kiosk/managed-update/check?'+new URLSearchParams({...identity,currentVersion:'1.2.20-rc.23'});
+    const heartbeat=()=>req('/api/kiosk/health',{kioskId,online:true,appVersion:'1.2.20-rc.23'});
+    const readConfig=async()=>{
+      const {data}=await req('/api/kiosk/config?kioskId='+kioskId);
+      return {services:data.services,pricing:data.pricing,settings:data.kiosk.customerSettings,project:data.kiosk.projectId};
+    };
+    const binding=async()=> (await req('/api/kiosk/setup/check',{kioskId,setupCode,deviceId})).data.kiosk;
+    assert.equal((await heartbeat()).status,200);
+    assert.equal((await req(check,undefined,updater)).status,200);
+    const config=await readConfig(), previous=await binding();
+    assert.ok(previous.activatedAt && previous.deviceLocked);
+    const paid=await create('CHECKOUT-PRIOR-PAID'), pending=await create('PRIOR-QR');
+    const event=eventFor(paid,'payment.captured');
+    assert.equal((await deliver(event,'prior-paid')).status,200);
+    assert.equal((await poll(paid.job.jobId)).paymentStatus,'Payment Success');
+    await stop();
+    await start();
+    assert.equal((await heartbeat()).status,200);
+    assert.equal((await req(check,undefined,updater)).status,200);
+    assert.deepEqual(await readConfig(),config);
+    const current=await binding();
+    assert.equal(current.activatedAt,previous.activatedAt);
+    assert.equal(current.deviceLocked,true);
+    assert.equal(current.reusableIdentity,false);
+    assert.equal((await req('/api/kiosk/setup/check',{kioskId,setupCode,deviceId:'f'.repeat(64)})).status,409);
+    assert.equal((await poll(paid.job.jobId)).paymentStatus,'Payment Success');
+    assert.equal((await req('/api/print/start',{jobId:paid.job.jobId})).status,200);
+    const done=await req('/api/print/status',{jobId:paid.job.jobId,kioskId,service:'print',fileName:'fixture.pdf',
+      pageCount:1,copies:1,colorMode:'bw',printStatus:'Completed',completionConfirmed:true});
+    assert.equal(done.status,200);
+    assert.equal((await deliver(event,'prior-paid')).status,200);
+    assert.equal((await poll(paid.job.jobId)).printStatus,'Completed');
+    assert.equal((await poll(pending.job.jobId)).paymentStatus,'Payment Pending');
+    assert.equal((await req('/api/print/start',{jobId:pending.job.jobId})).status,409);
+    assert.equal((await deliver(eventFor(pending,'qr_code.credited'),'prior-qr')).status,200);
+    assert.equal((await req('/api/print/start',{jobId:pending.job.jobId})).status,200);
+  });
   for(const event of ['payment.captured','order.paid','payment.failed']) await t.test('Checkout '+event, async()=>{
     const c=await create('CHECKOUT-'+event);assert.ok(c.checkout?.orderId);assert.equal(c.qr,null);
     assert.equal((await req('/api/print/start',{jobId:c.job.jobId})).status,409);

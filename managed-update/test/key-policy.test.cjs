@@ -21,7 +21,16 @@ test('enrollment records a new device key but refuses trust migration and unknow
  assert.deepEqual(policy.enrollmentKeys({signingKeyIds:['newpc']},fresh,keys),['newpc']);assert.deepEqual(fresh,{kioskId:'NEW'});
  assert.throws(()=>policy.enrollmentKeys({signingKeyIds:['unknown']},fresh,keys),/not supported/);
  assert.throws(()=>policy.enrollmentKeys({signingKeyIds:['newpc']},{kioskId:'OLD',managedUpdateEnabled:true},keys),/cannot be changed/);
- assert.throws(()=>policy.enrollmentKeys({signingKeyIds:['newpc']},{kioskId:'KIOSK-01'},keys),/excluded/);
+ assert.throws(()=>policy.enrollmentKeys({signingKeyIds:['newpc']},{kioskId:'KIOSK-01'},keys),/protected/);
  assert.deepEqual(policy.enrollmentKeys({signingKeyIds:['newpc']},{kioskId:'NEW',managedUpdateEnabled:true,managedUpdateSigningKeyIds:['newpc']},keys),['newpc']);
  assert.equal(policy.enrollmentKeys({},fresh,keys),undefined);
+});
+
+test('recreated KIOSK-01 can enroll without becoming a new-key release target',()=>{
+ const fresh={kioskId:'KIOSK-01',setupIdentityVersion:1};
+ assert.deepEqual(policy.enrollmentKeys({signingKeyIds:['newpc']},fresh,{newpc:pub}),['newpc']);
+ fresh.managedUpdateSigningKeyIds=['newpc'];
+ assert.equal(policy.supports({signingKeyId:'newpc'},fresh),false);
+ assert.equal(policy.supports({signingKeyId:'primary'},fresh),false);
+ assert.equal(policy.supports({signingKeyId:'newpc'},{...fresh,setupIdentityVersion:0}),false);
 });

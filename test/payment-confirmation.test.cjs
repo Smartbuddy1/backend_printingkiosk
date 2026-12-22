@@ -7,10 +7,10 @@ const { spawn } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 
-test('payment API regression: exact deployed server, mocked provider, no network or hardware', { timeout: 45000 }, async t => {
+test('payment API regression: exported release server, mocked provider, no network or hardware', { timeout: 90000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiosk-deploy-test-'));
   fs.mkdirSync(path.join(dir, 'managed-update'));
-  for (const name of ['server.js', 'rds-store.js', 'scanner.cjs']) fs.copyFileSync(path.join(root, name), path.join(dir, name));
+  for (const name of ['server.js', 'rds-store.js', 'scanner.cjs', 'job-integrity.cjs']) fs.copyFileSync(path.join(root, name), path.join(dir, name));
   for (const name of ['backend.cjs', 'protocol.cjs', 'artifacts.cjs', 'transaction.cjs', 'key-policy.cjs']) fs.copyFileSync(path.join(root, 'managed-update', name), path.join(dir, 'managed-update', name));
   // .env loading is disabled only in the disposable fixture, never in shipped source.
   fs.writeFileSync(path.join(dir, 'load-env.js'), 'exports.loadEnv = () => ({});');
@@ -26,6 +26,7 @@ test('payment API regression: exact deployed server, mocked provider, no network
     process.on('message',m=>{if(m==='stop')process.exit(0);});
 
     const fs=require('node:fs');
+    const rename=fs.renameSync;fs.renameSync=function(a,b){if(String(b).endsWith('data.json') && fs.existsSync('fail-save'))throw Error('Injected disk write failure');return rename(a,b);};
     const {EventEmitter}=require('node:events');
     require('node:https').request=(options,callback)=>{
       if(options.hostname!=='api.razorpay.com')throw Error('Unexpected provider host');
@@ -39,7 +40,8 @@ test('payment API regression: exact deployed server, mocked provider, no network
         if(options.method==='POST'&&options.path==='/v1/payments/qr_codes'){
           if(body.notes.jobId.startsWith('CHECKOUT')){status=400;payload={error:{description:'Fixture QR product unavailable'}};}
           else payload={id:'qr_'+body.notes.jobId,image_url:'https://fixture.invalid/qr.png',close_by:Math.floor(Date.now()/1000)+900};
-        }else if(options.method==='POST'&&options.path==='/v1/orders')payload={id:'order_'+body.notes.jobId,amount:body.amount,currency:'INR',status:'created'};
+        }else if(options.method==='POST'&&options.path.endsWith('/close'))payload={status:'closed'};
+        else if(options.method==='POST'&&options.path==='/v1/orders')payload={id:'order_'+body.notes.jobId+'_'+body.amount,amount:body.amount,currency:'INR',status:'created'};
         else if(options.method==='GET' && options.path.startsWith('/v1/payments/qr_codes?payment_id=')){
           if(state.unavailable){status=503;payload={error:{description:'Fixture unavailable'}};}
           else {const id=decodeURIComponent(options.path.split('payment_id=')[1]);payload={items:(state.mappings?.[id]||[]).map(id=>({id,entity:'qr_code'}))};}
@@ -47,7 +49,7 @@ test('payment API regression: exact deployed server, mocked provider, no network
           if(state.unavailable){status=503;payload={error:{description:'Fixture unavailable'}};}
           else {const qr=decodeURIComponent(options.path.split('/')[4]);payload={items:state.payments?.[qr]||[]};}
         }else throw Error('Unexpected provider API: '+options.method+' '+options.path);
-        const response=new EventEmitter();response.statusCode=status;callback(response);response.emit('data',Buffer.from(JSON.stringify(payload)));response.emit('end');
+        const reply=()=>{const response=new EventEmitter();response.statusCode=status;callback(response);response.emit('data',Buffer.from(JSON.stringify(payload)));response.emit('end');};if(options.method==='POST'&&state.createDelay)setTimeout(reply,state.createDelay);else reply();
       });return request;
     };
     require('./server.js');
@@ -79,7 +81,7 @@ test('payment API regression: exact deployed server, mocked provider, no network
   };
   await start();
   const req = async (route, body, headers = {}, method = body === undefined ? 'GET' : 'POST') => {
-    if (method !== 'GET' && /^\/api\/super-admin\/(services|kiosk-services|kiosks|projects|kioskAdmins)(\/|$)/.test(route)) {
+    if (method !== 'GET' && /^\/api\/super-admin\/(services|kiosk-services|kiosks|projects|kioskAdmins|kiosk-pricing)(\/|$)/.test(route)) {
       const snapshot = await (await fetch(origin + '/api/super-admin/snapshot', {headers})).json();
       headers = {...headers, 'X-Kiosk-Config-Version': String(snapshot.data.config.version)};
     }
@@ -234,10 +236,121 @@ test('payment API regression: exact deployed server, mocked provider, no network
     await new Promise(resolve=>setTimeout(resolve,4100));
     assert.equal((await poll(c.job.jobId)).paymentStatus,'Payment Success');
   });
+  await t.test('100 concurrent invoices have unique IDs; kiosk collisions cannot steal a job',async()=>{
+    const invoices=await Promise.all(Array.from({length:100},(_,i)=>create('FLEET-'+i)));
+    assert.equal(new Set(invoices.map(c=>c.payment.paymentId)).size,100);
+    const c=invoices[0];
+    assert.equal((await req('/api/payment/create',{jobId:c.job.jobId,kioskId:ids[1],service:'print',pageCount:1})).status,409);
+    const saved=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.jobs.find(j=>j.jobId===c.job.jobId);
+    assert.equal(saved.kioskId,ids[0]);
+  });
+  await t.test('invoice fields cannot be raised after order; completed replay cannot restart',async()=>{
+    const c=await create('CHECKOUT-IMMUTABLE');
+    for(const route of ['/api/files/upload','/api/jobs/settings']) {
+      assert.equal((await req(route,{jobId:c.job.jobId,kioskId:ids[0],copies:99,pageCount:99})).status,409,route);
+    }
+    assert.equal((await deliver(eventFor(c,'payment.captured'),'immutable-paid')).status,200);
+    assert.equal((await req('/api/print/status',{jobId:c.job.jobId,printStatus:'Completed',completionConfirmed:true})).status,200);
+    assert.equal((await req('/api/print/start',{jobId:c.job.jobId})).data.alreadyStarted,true);
+    assert.equal((await create(c.job.jobId)).alreadyPaid,true);
+    assert.equal((await poll(c.job.jobId)).printStatus,'Completed');
+  });
+  await t.test('legacy Back/edit creates a fresh invoice; paying the old amount never releases changed documents',async()=>{
+    const c=await create('CHECKOUT-LEGACY-EDIT');
+    const newer=await req('/api/payment/create',{jobId:c.job.jobId,kioskId:ids[0],service:'print',pageCount:1,copies:2,colorMode:'bw'});
+    assert.equal(newer.status,201);assert.notEqual(newer.data.payment.paymentId,c.payment.paymentId);
+    assert.equal(newer.data.payment.amountInPaise,c.payment.amountInPaise*2);
+    assert.equal((await deliver(eventFor(c,'payment.captured'),'old-invoice-paid')).status,200);
+    assert.equal((await poll(c.job.jobId)).paymentRecoveryRequired,true);
+    assert.notEqual((await poll(c.job.jobId)).paymentStatus,'Payment Success');
+    assert.equal((await req('/api/print/start',{jobId:c.job.jobId})).status,409);
+  });
+  await t.test('late capture during replacement-order creation cannot be overwritten by pending',async()=>{
+    const c=await create('CHECKOUT-REVISION-RACE');state({createDelay:150});
+    const replacement=req('/api/payment/create',{jobId:c.job.jobId,kioskId:ids[0],service:'print',pageCount:1,copies:2,colorMode:'bw'});
+    await new Promise(resolve=>setTimeout(resolve,35));
+    assert.equal((await deliver(eventFor(c,'payment.captured'),'revision-race-paid')).status,200);
+    assert.equal((await replacement).status,409);state({});
+    const job=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.jobs.find(j=>j.jobId===c.job.jobId);
+    assert.equal(job.paymentStatus,'Payment Success');assert.equal(job.paymentRecoveryRequired,true);
+    assert.equal((await req('/api/print/start',{jobId:c.job.jobId})).status,409);
+  });
+  await t.test('failed durable save returns 503 for webhook, polling and print gate; retry recovers',async()=>{
+    const c=await create('CHECKOUT-DURABLE');const body=eventFor(c,'payment.captured');
+    fs.writeFileSync(path.join(dir,'fail-save'),'fixture');
+    try {
+      assert.equal((await deliver(body,'durable-retry')).status,503);
+      assert.equal((await req('/api/print/status/'+c.job.jobId)).status,503);
+      assert.equal((await req('/api/print/start',{jobId:c.job.jobId})).status,503);
+    } finally {fs.unlinkSync(path.join(dir,'fail-save'));}
+    assert.equal((await deliver(body,'durable-retry')).status,200);
+    const disk=JSON.parse(fs.readFileSync(path.join(dir,'data.json'),'utf8'));
+    assert.equal(disk.payments.find(p=>p.paymentId===c.payment.paymentId).status,'Success');
+    assert.equal((await req('/api/print/start',{jobId:c.job.jobId})).status,200);
+  });
+  await t.test('enrolled runtime authenticates writes and heartbeat; expiry closes QR and records late money',async()=>{
+    const enrolled=await req('/api/kiosk/managed-update/enroll',{kioskId:ids[1],setupCode,deviceId,channel:'production',runtimeAuthVersion:1});
+    assert.equal(enrolled.status,200,JSON.stringify(enrolled.data));assert.equal(enrolled.data.runtimeAuthVersion,1);
+    const headers={'x-kiosk-runtime-id':ids[1],'x-kiosk-runtime-token':enrolled.data.token};
+    const body={jobId:'STRICT-SESSION',kioskId:ids[1],service:'print',fileName:'fixture.pdf',pageCount:1,copies:1,colorMode:'bw',customerSessionExpiresAt:Date.now()+180000};
+    assert.equal((await req('/api/payment/create',body)).status,403);
+    assert.equal((await req('/api/kiosk/health',{kioskId:ids[1],online:true})).status,403);
+    const result=await req('/api/payment/create',body,headers);assert.equal(result.status,201,JSON.stringify(result.data));const c=result.data;
+    assert.equal((await req('/api/print/status',{jobId:body.jobId,printStatus:'Completed'})).status,403);
+    assert.equal((await req('/api/payment/end-session',{jobId:body.jobId},headers)).status,200);
+    assert.equal((await req('/api/payment/'+c.payment.paymentId)).status,410);
+    assert.equal((await snapshotPayment(c)).qrClosePending,false);
+    assert.equal((await deliver(eventFor(c,'qr_code.credited'),'late-session')).status,200);
+    const job=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.jobs.find(j=>j.jobId===body.jobId);
+    assert.equal(job.paymentRecoveryRequired,true);assert.equal(job.printStatus,'Payment Success Print Failed');
+    assert.equal((await req('/api/print/start',{jobId:body.jobId},headers)).status,409);
+    assert.equal((await req('/api/payment/create',{jobId:'LEGACY-STILL-WORKS',kioskId:ids[0],service:'print',pageCount:1})).status,201);
+  });
+  await t.test('server-priced free printing retains approval and durable completion without a gateway charge',async()=>{
+    const priced=await req('/api/super-admin/kiosk-pricing/'+ids[0],{rates:{print:{bw:0,color:0}}},admin,'PUT');
+    assert.equal(priced.status,200,JSON.stringify(priced.data));
+    const c=await req('/api/payment/create',{jobId:'FREE-PRINT',kioskId:ids[0],service:'print',pageCount:3,copies:2,colorMode:'bw'});
+    assert.equal(c.status,201);assert.equal(c.data.freePrint,true);assert.equal(c.data.payment,null);
+    const result=await req('/api/print/status',{jobId:'FREE-PRINT',printStatus:'Completed',completionConfirmed:true});
+    assert.equal(result.status,200);assert.equal(result.data.job.paymentStatus,'Payment Success');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'data.json'),'utf8')).jobs.find(j=>j.jobId==='FREE-PRINT').printStatus,'Completed');
+    assert.equal((await req('/api/super-admin/kiosk-pricing/'+ids[0],{},admin,'DELETE')).status,200);
+  });
+  for (const kioskId of ['KIOSK-01','REUSED-02']) await t.test('delete and recreate '+kioskId+': new install works; old token/device cannot take over',async()=>{
+    const initial=(await req('/api/super-admin/snapshot',undefined,admin)).data.data.kiosks;
+    if(initial.some(k=>k.kioskId===kioskId))assert.equal((await req('/api/super-admin/kiosks/'+kioskId,{},admin,'DELETE')).status,200);
+    assert.equal((await req('/api/super-admin/kiosks',{kioskId,name:'Old fixture',projectId,setupCode:'OLD-CODE'},admin)).status,201);
+    assert.equal((await req('/api/kiosk/setup/activate',{kioskId,setupCode:'OLD-CODE',deviceId})).status,200);
+    const old=await req('/api/kiosk/managed-update/enroll',{kioskId,setupCode:'OLD-CODE',deviceId,channel:'production',runtimeAuthVersion:1});assert.equal(old.status,200);
+    if(kioskId==='KIOSK-01') {
+      assert.equal((await req('/api/kiosk/setup/activate',{kioskId,setupCode:'OLD-CODE',deviceId,setupIdentityVersion:1})).status,409);
+      assert.equal((await req('/api/kiosk/managed-update/enroll',{kioskId,setupCode:'OLD-CODE',deviceId,channel:'production',signingKeyIds:['primary']})).status,400);
+    }
+    const historyId='HISTORY-'+kioskId;
+    const oldHeaders={'x-kiosk-runtime-id':kioskId,'x-kiosk-runtime-token':old.data.token};
+    assert.equal((await req('/api/payment/create',{jobId:historyId,kioskId,service:'print',pageCount:1},oldHeaders)).status,201);
+    assert.equal((await req('/api/super-admin/kiosks/'+kioskId,{},admin,'DELETE')).status,200);
+    assert.equal((await req('/api/super-admin/kiosks',{kioskId,name:'Recreated fixture',projectId,setupCode:'NEW-CODE'},admin)).status,201);
+    const identity={kioskId,setupCode:'NEW-CODE',deviceId:'b'.repeat(64),setupIdentityVersion:1};
+    assert.equal((await req('/api/kiosk/setup/check',{...identity,setupCode:'OLD-CODE'})).status,403);
+    const check=await req('/api/kiosk/setup/check',identity);assert.equal(check.status,200);assert.equal(check.data.kiosk.reusableIdentity,true);assert.equal(check.data.kiosk.alreadyActivated,false);
+    assert.equal((await req('/api/kiosk/setup/activate',identity)).status,200);
+    const fresh=await req('/api/kiosk/managed-update/enroll',{...identity,channel:'production',policy:'application-v2',runtimeAuthVersion:1,signingKeyIds:['primary']});
+    assert.equal(fresh.status,200,JSON.stringify(fresh.data));assert.equal(fresh.data.setupIdentityVersion,1);assert.notEqual(fresh.data.token,old.data.token);
+    assert.equal((await req('/api/kiosk/setup/check',{...identity,deviceId})).status,409);
+    assert.equal((await req('/api/kiosk/health',{kioskId,online:true},oldHeaders)).status,403);
+    assert.equal((await req('/api/payment/create',{jobId:'STALE-'+kioskId,kioskId,service:'print',pageCount:1},oldHeaders)).status,403);
+    const qs=new URLSearchParams({kioskId,deviceId:identity.deviceId,channel:'production',policy:'application-v2',currentVersion:'1.2.20-rc.57'});
+    assert.equal((await req('/api/kiosk/managed-update/check?'+qs,undefined,{'x-kiosk-update-token':old.data.token})).status,403);
+    assert.equal((await req('/api/kiosk/managed-update/check?'+qs,undefined,{'x-kiosk-update-token':fresh.data.token})).status,200);
+    assert.ok((await req('/api/super-admin/snapshot',undefined,admin)).data.data.jobs.some(j=>j.jobId===historyId),'Historical jobs are retained');
+    assert.equal((await req('/api/kiosk/setup/check',identity)).data.kiosk.reusableIdentity,true);
+  });
   await t.test('success survives restart and replay does not requeue',async()=>{
     state({});await stop();await start();
     assert.equal((await poll('QR-DIRECT')).paymentStatus,'Payment Success');
     assert.equal((await poll('QR-DIRECT')).printStatus,'Printing');
+    for(const kioskId of ['KIOSK-01','REUSED-02']) assert.equal((await req('/api/kiosk/setup/check',{kioskId,setupCode:'NEW-CODE',deviceId:'b'.repeat(64)})).data.kiosk.reusableIdentity,true);
   });
   await t.test('without webhook secret webhook rejects; independent QR verification still works',async()=>{
     await stop();delete env.RAZORPAY_WEBHOOK_SECRET;await start();

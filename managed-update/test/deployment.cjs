@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '../..');
 test('deployment backend: auth, enrollment, signed upload, CLI target/pause, persistence and legacy isolation', { timeout: 45000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiosk-deploy-test-'));
   fs.mkdirSync(path.join(dir, 'managed-update'));
-  for (const name of ['server.js', 'rds-store.js', 'scanner.cjs']) fs.copyFileSync(path.join(root, name), path.join(dir, name));
+  for (const name of ['server.js', 'rds-store.js', 'scanner.cjs', 'job-integrity.cjs']) fs.copyFileSync(path.join(root, name), path.join(dir, name));
   for (const name of ['backend.cjs', 'protocol.cjs', 'artifacts.cjs', 'transaction.cjs', 'key-policy.cjs']) fs.copyFileSync(path.join(root, 'managed-update', name), path.join(dir, 'managed-update', name));
   // .env loading is disabled only in the disposable fixture, never in shipped source.
   fs.writeFileSync(path.join(dir, 'load-env.js'), 'exports.loadEnv = () => ({});');
@@ -155,14 +155,28 @@ test('deployment backend: auth, enrollment, signed upload, CLI target/pause, per
   assert.deepEqual((await req('/api/super-admin/snapshot',undefined,admin)).data.data.kiosks.find(k=>k.kioskId===ids[0]),original);
   const freshId='NEWPC-KEY-FIXTURE';
   assert.equal((await req('/api/super-admin/kiosks',{kioskId:freshId,name:'New PC fixture',projectId,setupCode},admin)).status,201);
-  assert.equal((await req('/api/kiosk/setup/activate',{kioskId:freshId,setupCode,deviceId})).status,200);
+  const setup={kioskId:freshId,setupCode,deviceId,setupIdentityVersion:1};
+  const preflight=await req('/api/kiosk/setup/check',setup);
+  assert.equal(preflight.status,200);
+  assert.equal(preflight.data.kiosk.reusableIdentity,true);
+  assert.equal(preflight.data.kiosk.deviceLocked,false);
+  assert.equal((await req('/api/kiosk/setup/activate',setup)).status,200);
   const freshIdentity={kioskId:freshId,deviceId,channel:'staging',policy:'application-v2'};
   const capabilities=await req('/api/kiosk/managed-update/capabilities');
+  for(const feature of ['runtime-auth-v1','payment-integrity-v1','reusable-kiosk-id-v1','signing-key-registration-v1']){
+    assert.ok(capabilities.data.features.includes(feature),feature);
+  }
   assert.ok(capabilities.data.signingKeyIds.includes('primary'));assert.ok(capabilities.data.signingKeyIds.includes('newpc'));
   assert.equal(capabilities.data.signingKeyFingerprints.newpc,crypto.createHash('sha256').update(newPair.publicKey.export({type:'spki',format:'der'})).digest('hex'));
   assert.equal((await req('/api/super-admin/managed-update/capabilities')).status,401);
-  const freshEnroll=await req('/api/kiosk/managed-update/enroll',{...freshIdentity,setupCode,signingKeyIds:['newpc']});
+  const freshEnroll=await req('/api/kiosk/managed-update/enroll',{...freshIdentity,setupCode,runtimeAuthVersion:1,signingKeyIds:['newpc']});
   assert.equal(freshEnroll.status,200);assert.deepEqual(freshEnroll.data.signingKeyIds,['newpc']);
+  assert.equal(freshEnroll.data.runtimeAuthVersion,1);
+  assert.equal(freshEnroll.data.setupIdentityVersion,1);
+  const retry=await req('/api/kiosk/setup/check',setup);
+  assert.equal(retry.data.kiosk.alreadyActivated,true);
+  assert.equal(retry.data.kiosk.deviceLocked,true);
+  assert.equal(retry.data.kiosk.reusableIdentity,true);
   const freshAuth={'x-kiosk-update-token':freshEnroll.data.token};
   const next=build({version:'1.2.20-rc.24.1',channel:'staging',backend:'https://updates.example.test',privateKey:newPair.privateKey,keyId:'newpc',policy:'application-v2',files:[{file:'resources/app/package.json',from:[null],bytes:Buffer.from(JSON.stringify({version:'1.2.20-rc.24.1',main:'electron/main.js'}))}],targetKioskIds:[freshId]});
   assert.equal((await req('/api/super-admin/managed-update/artifacts',{manifest:next.manifest,artifact:next.bytes.toString('base64')},admin)).status,201);

@@ -23,6 +23,25 @@ process.on("unhandledRejection", (reason) => {
   console.error("Unhandled promise rejection (process kept alive):", reason);
 });
 
+const integrity = require('./job-integrity.cjs');
+const paymentWritesPending = new Set();
+const paymentWriteRevisions = new Map();
+async function commitPaymentState(job) {
+  const id = job.jobId;
+  const revision = (paymentWriteRevisions.get(id) || 0) + 1;
+  paymentWriteRevisions.set(id, revision);
+  paymentWritesPending.add(id);
+  try {
+    const result = await saveData();
+    if (!result?.ok) throw result?.error || new Error('Save failed');
+    if (paymentWriteRevisions.get(id) === revision) paymentWritesPending.delete(id);
+  } catch {
+    throw Object.assign(new Error('Payment storage unavailable. Please retry the same payment reference.'), {statusCode:503});
+  }
+}
+async function ensurePaymentDurable(job) {
+  if (paymentWritesPending.has(job.jobId)) await commitPaymentState(job);
+}
 const PORT = Number(process.env.PORT || 5080);
 const HOST = process.env.HOST || "";
 const DISABLE_ADMIN_ACCESS = process.env.DISABLE_ADMIN_ACCESS === "true";
@@ -754,10 +773,53 @@ function touchConfig(reason = "config-updated") {
   return db.config;
 }
 
+const businessDateFormatter = new Intl.DateTimeFormat("sv-SE", {timeZone: "Asia/Kolkata"});
+function businessDate(value) {
+  const date = new Date(value);
+  return value && Number.isFinite(date.getTime()) ? businessDateFormatter.format(date) : "";
+}
+
+function collectedRevenue(jobs, day = "") {
+  const linked = new Set();
+  const captures = new Set();
+  const byId = new Map(jobs.map(job => [job.jobId, job]));
+  let paise = 0;
+  function add(status, date, amount, capture) {
+    if (!/^(?:payment[ _-]+)?(?:success|successful|captured|paid|completed)$/i.test(String(status || "").trim())) return;
+    if (day && businessDate(date) !== day) return;
+    if (capture && captures.has(capture)) return;
+    if (capture) captures.add(capture);
+    if (Number.isFinite(Number(amount))) paise += Math.round(Number(amount) * 100);
+  }
+  for (const payment of paymentsForJobs(jobs)) {
+    const job = byId.get(payment.jobId) || {};
+    linked.add(payment.jobId);
+    add(payment.status || job.paymentStatus, payment.paidAt || payment.createdAt || job.completedAt || job.createdAt,
+      Number(payment.amount) || Number(payment.amountInPaise) / 100 || job.amount,
+      payment.razorpayPaymentId || payment.gatewayTransactionId || payment.upiReferenceId);
+  }
+  for (const job of jobs) {
+    if (!linked.has(job.jobId)) add(job.paymentStatus || job.payment, job.paidAt || job.completedAt || job.createdAt || job.date, job.amount);
+  }
+  return paise / 100;
+}
+
 function writeJsonAtomic(filePath, value) {
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(value, null, 2));
-  fs.renameSync(tempPath, filePath);
+  const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(value, null, 2), {flush:true});
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tempPath, filePath);
+        break;
+      } catch (error) {
+        // A Windows file reader can briefly hold the destination without delete sharing.
+        if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(error.code) || attempt >= 6) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (2 ** attempt));
+      }
+    }
+  }
+  catch (error) { try { fs.unlinkSync(tempPath); } catch {} throw error; }
 }
 
 function dataSnapshot() {
@@ -811,6 +873,7 @@ async function persistWithRetry(saveFn, label, maxAttempts = 3) {
 function persistDatabaseSnapshot(options = {}) {
   if (!rdsStore.enabled()) return Promise.resolve({ ok: true });
 
+  heartbeatBatch = null;
   const snapshot = clonedDataSnapshot();
   const attempt = databaseSaveQueue.then(() => persistWithRetry(() => rdsStore.saveSnapshot(snapshot, options), "snapshot"));
   databaseSaveQueue = attempt;
@@ -823,14 +886,21 @@ function persistDatabaseSnapshot(options = {}) {
 // alertLogs, instead of the entire jobs/payments/services/kiosks snapshot.
 // Shares databaseSaveQueue with the full snapshot save so the two can never
 // race each other against the same tables.
+let heartbeatBatch = null;
 function persistKioskHeartbeat(kiosks, alertLogs = db.alertLogs) {
-  if (!rdsStore.enabled()) return Promise.resolve({ ok: true });
-
-  const kiosksSnapshot = JSON.parse(JSON.stringify(kiosks));
-  const alertLogsSnapshot = JSON.parse(JSON.stringify(alertLogs));
-  const attempt = databaseSaveQueue.then(() => persistWithRetry(() => rdsStore.saveKioskHeartbeat(kiosksSnapshot, alertLogsSnapshot), "kiosk heartbeat"));
-  databaseSaveQueue = attempt;
-  return attempt;
+  if (!rdsStore.enabled()) return Promise.resolve({ok:true});
+  if (!heartbeatBatch) {
+    const batch={kiosks:new Map(),alerts:new Map(),promise:null};
+    batch.promise=databaseSaveQueue.then(async()=>{
+      if (heartbeatBatch===batch) heartbeatBatch=null;
+      const rows=[...batch.kiosks.values()],alerts=[...batch.alerts.values()];
+      return persistWithRetry(()=>rdsStore.saveKioskHeartbeat(rows,alerts),'kiosk heartbeat');
+    });
+    heartbeatBatch=batch;databaseSaveQueue=batch.promise;
+  }
+  for (const kiosk of kiosks) heartbeatBatch.kiosks.set(kiosk.kioskId,JSON.parse(JSON.stringify(kiosk)));
+  for (const alert of alertLogs) heartbeatBatch.alerts.set(alert.id,JSON.parse(JSON.stringify(alert)));
+  return heartbeatBatch.promise;
 }
 
 function saveSettings() {
@@ -2479,8 +2549,11 @@ function paymentPageUrl(req, paymentId) {
   url.search = "";
   url.hash = "";
   url.searchParams.set("mobilePayment", paymentId);
-  // The public frontend proxies /api to the backend. Phones must not receive
-  // the backend's internal loopback/HTTP address in their checkout link.
+  // Same-origin as the page itself (not the raw backend address) so the
+  // phone's browser fetches through the frontend's own HTTPS domain (Vercel
+  // proxies /api/* to the real backend server-side) instead of calling the
+  // backend directly - a direct call from an https page to a plain-http
+  // backend origin gets silently blocked by the browser as mixed content.
   url.searchParams.set("backendUrl", new URL(pageOrigin).origin);
   return url.toString();
 }
@@ -2674,9 +2747,41 @@ function findRazorpayPaymentRecord(details = {}) {
   ));
 }
 
+const qrClosuresInFlight = new Set();
+async function closeEndedPaymentQr(job) {
+  for (const payment of db.payments.filter(p=>p.jobId===job.jobId && p.razorpayQrCodeId && p.status!=='Success' && !p.qrClosedAt)) {
+    if (qrClosuresInFlight.has(payment.paymentId)) continue;
+    qrClosuresInFlight.add(payment.paymentId);
+    try {
+      await razorpayRequest('POST','/v1/payments/qr_codes/'+encodeURIComponent(payment.razorpayQrCodeId)+'/close',{},2500);
+      payment.qrClosedAt=isoNow();payment.qrClosePending=false;
+    } catch { payment.qrClosePending=true; }
+    finally { qrClosuresInFlight.delete(payment.paymentId); }
+  }
+  await commitPaymentState(job);
+}
+async function endCustomerPaymentSession(job) {
+  if (['Printing','Completed'].includes(job.printStatus)) return;
+  if (job.paymentStatus==='Payment Success') {
+    job.paymentRecoveryRequired=true;job.printStatus='Payment Success Print Failed';
+    job.failureReason='Customer left before payment confirmation. Staff must reconcile printing or refund; do not charge again.';
+  }
+  job.customerSessionEndedAt ||= isoNow();
+  if (job.paymentStatus!=='Payment Success') job.printStatus='Cancelled';
+  await commitPaymentState(job);
+  await closeEndedPaymentQr(job);
+}
+async function sweepPaymentSessions() {
+  const due=db.jobs.filter(j=>j.runtimeAuthVersion===1 && j.paymentStatus!=='Payment Success' &&
+    ((j.customerSessionExpiresAt && j.customerSessionExpiresAt<=Date.now()) || j.customerSessionEndedAt) &&
+    (!j.customerSessionEndedAt || db.payments.some(p=>p.jobId===j.jobId && p.razorpayQrCodeId && !p.qrClosedAt && p.status!=='Success')));
+  due.sort((a,b)=>(a.sessionCloseAttemptAt || 0)-(b.sessionCloseAttemptAt || 0));
+  await Promise.allSettled(due.slice(0,20).map(job=>{job.sessionCloseAttemptAt=Date.now();return endCustomerPaymentSession(job);}));
+}
+
 function shouldQueueAfterPayment(job = {}) {
   const printStatus = String(job.printStatus || "");
-  return !["Printing", "Completed"].includes(printStatus);
+  return !job.customerSessionEndedAt && !job.paymentRecoveryRequired && !["Printing", "Completed"].includes(printStatus);
 }
 
 // Provider identifiers and the stored invoice, never client notes, authorize payment.
@@ -2735,7 +2840,7 @@ async function reconcileRazorpayQrPayment(job) {
         } });
         if (!validRazorpayConfirmation(payment, details)) continue;
         applyRazorpayWebhookUpdate(payment, { ...details, event: "qr.api.verified" });
-        saveData();
+        await commitPaymentState(job);
         break;
       }
     } catch {
@@ -2769,9 +2874,15 @@ function applyRazorpayWebhookUpdate(payment, details = {}) {
   const job = findJob(payment.jobId);
 
   if (payment.status === "Success") {
+    if (job) paymentWritesPending.add(job.jobId);
     payment.paidAt = payment.paidAt || now;
     if (job) {
       job.paymentStatus = "Payment Success";
+      if (job.customerSessionEndedAt || payment.superseded) {
+        job.printStatus='Payment Success Print Failed';
+        job.failureReason='Payment arrived after the customer session ended. Staff must reconcile printing or refund; do not charge again.';
+        job.paymentRecoveryRequired=true;
+      }
       if (shouldQueueAfterPayment(job)) {
         job.printStatus = "In Queue";
       }
@@ -2845,7 +2956,7 @@ async function handlePaymentWebhook(req, res, rawBody, body = {}) {
     return json(res, 409, { error: "Razorpay payment does not match the stored invoice." });
   }
   const job = applyRazorpayWebhookUpdate(payment, details);
-  saveData();
+  if (job) await commitPaymentState(job);
   rememberRazorpayWebhookEvent(details.eventId);
 
   return json(res, 200, {
@@ -3901,7 +4012,7 @@ function validateCustomerJobOptions(body = {}, existingJob = null) {
 function createJob(body) {
   const printOptions = normalizeJobPrintOptions(body);
   const job = {
-    jobId: body.jobId || `JOB-${Date.now()}`,
+    jobId: body.jobId || integrity.uniqueId('JOB', db.jobs, 'jobId'),
     kioskId: printOptions.kioskId,
     service: body.service || "print",
     fileName: body.fileName || "pending-upload.pdf",
@@ -3949,6 +4060,7 @@ function findJob(jobId) {
 
 function upsertPaymentJob(body) {
   const job = findJob(body.jobId) || createJob(body);
+  if (job.invoice) return job;
   const printOptions = normalizeJobPrintOptions(body, job);
 
   Object.assign(job, {
@@ -4157,7 +4269,7 @@ function releaseForKiosk(kiosk, currentVersion, requestedChannel = "") {
     : "production";
 
   return db.releases
-    .filter(release => release.format !== "printing-kiosk-files-v1")
+    .filter((release) => release.format !== "printing-kiosk-files-v1")
     .filter((release) => release.active && release.channel === channel)
     .filter((release) => compareReleaseVersions(release.version, currentVersion) > 0)
     .filter((release) => releaseRolloutIncludesKiosk(release, kiosk.kioskId))
@@ -4561,8 +4673,10 @@ function findCollectionItem(config, itemId) {
 }
 
 function validateSuperAdminRecord(collection, record, existing = null) {
-  if (collection === "releases" && (record?.format === "printing-kiosk-files-v1" || existing?.format === "printing-kiosk-files-v1")) return require("./managed-update/backend.cjs").validate(record, db.kiosks, existing);
   if (collection === "releases") {
+    if (record?.format === "printing-kiosk-files-v1" || existing?.format === "printing-kiosk-files-v1") {
+      return require("./managed-update/backend.cjs").validate(record, db.kiosks, existing);
+    }
     return validateReleaseRecord(record);
   }
 
@@ -4851,15 +4965,17 @@ async function handleSuperAdminCollection(req, res, collection, itemId, body) {
 // a retry after a slow response) can't both pass the "no pending payment
 // yet" check and each create a separate Razorpay order/QR.
 const paymentCreationLocks = new Map();
-// Capture belongs to the loopback Windows kiosk bridge, never EC2.
-const handleScannerRequest = require("./scanner.cjs").scannerHandler();
+// Hardware stays disabled in this guarded development backend. Staging may
+// inject createScanner(...) into scannerHandler after its own local setup.
+const handleScannerRequest = require('./scanner.cjs').scannerHandler();
 
 const server = http.createServer(async (req, res) => {
  try {
   if (req.method === "OPTIONS") return json(res, 200, { ok: true });
 
   const url = new URL(req.url, `http://${req.headers.host}`);
-  if (url.pathname === "/api/scanner/capture") return handleScannerRequest(req, res);
+  if (url.pathname === '/api/scanner/capture') return handleScannerRequest(req, res);
+
 
   if (req.method === "POST" && url.pathname === "/api/payment/webhook") {
     const rawBody = await readRawBody(req);
@@ -4927,8 +5043,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && url.pathname === "/api/health") {
-    return json(res, 200, {
-      ok: true,
+    return json(res, rdsStore.healthy() ? 200 : 503, {
+      ok: rdsStore.healthy(),
       service: "printing-kiosk-backend",
       persistence: rdsStore.enabled() ? "postgresql" : "local-json",
       payments: razorpayStatus(),
@@ -5005,6 +5121,7 @@ const server = http.createServer(async (req, res) => {
     db, validateSetup: validateKioskActivationRequest, validateDevice: validateKioskDevice,
     save: kiosk => saveKioskHeartbeatData(kiosk, []), json
   })) return;
+
   if (req.method === "GET" && url.pathname === "/api/kiosk/update/manifest") {
     const validation = validateKioskDevice(Object.fromEntries(url.searchParams.entries()));
     if (validation.error) return json(res, validation.status, { error: validation.error });
@@ -5139,6 +5256,8 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
       return json(res, 403, { error: "Device identity does not match this kiosk activation." });
     }
 
+    const runtimeError = integrity.authorize(req, kiosk);
+    if (runtimeError) return json(res,403,{error:runtimeError});
     const printerHealth = normalizeKioskPrinterHealth(body.printerHealth || body.printer || {});
     const now = isoNow();
     // Use `ready` (printer physically ready) for printer readiness.
@@ -5251,7 +5370,8 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
         status: validation.kiosk.status,
         activatedAt: validation.kiosk.activatedAt || null,
         alreadyActivated: Boolean(validation.kiosk.activatedAt),
-        deviceLocked: Boolean(validation.existingDeviceId)
+        deviceLocked: Boolean(validation.existingDeviceId),
+        reusableIdentity: integrity.freshIdentityAllowed(validation.kiosk)
       }
     });
   }
@@ -5263,11 +5383,16 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     }
 
     const { kiosk, activationDeviceId, existingDeviceId } = validation;
+    const beforeActivation={...kiosk};
+    if (body.setupIdentityVersion===1) {
+      if (kiosk.kioskId==='KIOSK-01' && !integrity.freshIdentityAllowed(kiosk)) return json(res,409,{error:'This is an existing legacy kiosk identity. Its installation remains protected.'});
+      if (integrity.freshIdentityAllowed(kiosk)) {kiosk.setupIdentityVersion=1;kiosk.runtimeAuthVersion=1;}
+    }
     kiosk.status = "online";
     kiosk.activatedAt = kiosk.activatedAt || isoNow();
     kiosk.activationDeviceId = existingDeviceId || activationDeviceId;
     kiosk.lastOnline = isoNow();
-    if (!(await saveKioskHeartbeatData(kiosk, [])).ok) return json(res, 502, {error: "Could not persist kiosk activation."});
+    if (!(await saveKioskHeartbeatData(kiosk, [])).ok) { Object.keys(kiosk).forEach(k=>delete kiosk[k]);Object.assign(kiosk,beforeActivation);return json(res, 502, {error: "Could not persist kiosk activation."}); }
 
     return json(res, 200, {
       ok: true,
@@ -5608,6 +5733,29 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     }));
   }
 
+  const jobWriteRoutes = new Set(['/api/jobs/create','/api/files/upload','/api/jobs/settings','/api/payment/create','/api/print/start','/api/print/status','/api/payment/end-session']);
+  if (req.method === 'POST' && jobWriteRoutes.has(url.pathname)) {
+    const existing = findJob(body.jobId);
+    const kiosk = kioskForConfig(existing?.kioskId || body.kioskId || defaultKioskId());
+    const authError = integrity.authorize(req, kiosk, existing);
+    if (authError) return json(res, 403, {error: authError});
+    const legacyInvoiceRevision = url.pathname==='/api/payment/create' && existing &&
+      existing.paymentStatus!=='Payment Success' && existing.runtimeAuthVersion!==1 && kiosk?.runtimeAuthVersion!==1 &&
+      !integrity.authenticated(req,kiosk) && (!body.kioskId || String(body.kioskId).toUpperCase()===existing.kioskId);
+    const conflict = legacyInvoiceRevision ? '' : integrity.mutationError(existing, body, db.payments);
+    if (conflict) return json(res, 409, {error: conflict, code:'INVOICE_LOCKED'});
+    if (existing?.invoice && ['/api/files/upload','/api/jobs/settings'].includes(url.pathname)) return json(res,200,{job:existing});
+    if (url.pathname === '/api/jobs/create' && existing) return json(res, 200, {job:existing});
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/payment/end-session') {
+    const job=findJob(body.jobId);
+    if (!job) return json(res,404,{error:'Job not found.'});
+    if (job.runtimeAuthVersion !== 1) return json(res,200,{ok:true,legacy:true});
+    await endCustomerPaymentSession(job);
+    return json(res,200,{ok:true});
+  }
+
   if (req.method === "POST" && url.pathname === "/api/jobs/create") {
     const settingsError = validateCustomerJobOptions(body);
     if (settingsError) return json(res, 400, { error: settingsError });
@@ -5681,6 +5829,8 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     const job = findJob(payment.jobId);
     if (!job) return json(res, 404, { error: "Payment job was not found." });
 
+    if (job.customerSessionEndedAt && payment.status !== 'Success') return json(res,410,{error:'This kiosk session has ended. Please start again at the kiosk.'});
+    await ensurePaymentDurable(job);
     return json(res, 200, {
       payment,
       job,
@@ -5693,14 +5843,32 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     const settingsError = validateCustomerJobOptions(body, existingJob);
     if (settingsError) return json(res, 400, { error: settingsError });
 
+    if (existingJob?.paymentStatus === 'Payment Success') {
+      await ensurePaymentDurable(existingJob);
+      await commitPaymentState(existingJob);
+      const payment = db.payments.find(p => p.jobId === existingJob.jobId && p.status === 'Success');
+      return json(res, 201, {job:existingJob,payment:payment || null,alreadyPaid:true,freePrint:!payment,checkout:null,qr:null});
+    }
+    if (existingJob?.customerSessionEndedAt) return json(res,409,{error:'This customer session has ended. Start a new job.'});
+    if (existingJob?.invoice && !integrity.unchanged(existingJob,body)) {
+      if (paymentCreationLocks.has(existingJob.jobId)) return json(res,409,{error:'Invoice creation is still in progress. Please retry.'});
+      for (const old of db.payments.filter(p=>p.jobId===existingJob.jobId)) old.superseded=true;
+      delete existingJob.invoice;
+    }
     const job = upsertPaymentJob(body);
+    if (integrity.authenticated(req, kioskForConfig(job.kioskId))) job.runtimeAuthVersion = 1;
     const amount = amountToPaise(job.amount);
+    job.invoice = integrity.invoice(job);
+    if (job.runtimeAuthVersion === 1 && Number.isFinite(Number(body.customerSessionExpiresAt))) {
+      job.customerSessionExpiresAt = Math.min(Date.now()+180000,Math.max(Date.now(),Number(body.customerSessionExpiresAt)));
+    }
 
     if (Number.isFinite(amount) && amount <= 0) {
       job.amount = 0;
       job.paymentStatus = "Payment Success";
       job.printStatus = "In Queue";
-      saveData();
+      job.invoice = integrity.invoice(job);
+      await commitPaymentState(job);
       return json(res, 201, {
         job,
         payment: null,
@@ -5743,13 +5911,14 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
       // it was created, e.g. the customer changed copies/pages).
       const reusablePending = db.payments.find((payment) => (
         payment.jobId === job.jobId &&
-        payment.status === "Pending" &&
+        payment.status === "Pending" && !payment.superseded &&
         payment.gateway === "razorpay" &&
         payment.amountInPaise === amount &&
         (Date.now() - new Date(payment.createdAt).getTime()) < QR_CODE_EXPIRY_SECONDS * 1000
       ));
 
       if (reusablePending) {
+        await commitPaymentState(job);
         return json(res, 201, {
           job,
           payment: reusablePending,
@@ -5790,7 +5959,7 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
       }
 
       const payment = {
-        paymentId: `PAY-${Date.now()}`,
+        paymentId: integrity.uniqueId('PAY', db.payments, 'paymentId'),
         gateway: "razorpay",
         jobId: job.jobId,
         amount: job.amount,
@@ -5806,8 +5975,17 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
         createdAt: new Date().toISOString()
       };
       db.payments.push(payment);
+      job.invoice = integrity.invoice(job);
+      // A late callback may arrive while the replacement invoice is being created.
+      // Never overwrite a captured payment with Pending after a provider await.
+      if (job.paymentStatus === 'Payment Success' || job.paymentRecoveryRequired) {
+        await commitPaymentState(job);
+        await closeEndedPaymentQr(job);
+        return json(res,409,{error:'Payment was received while this invoice was being prepared. Check the existing payment before retrying.'});
+      }
       job.paymentStatus = "Payment Pending";
-      saveData();
+      await commitPaymentState(job);
+      if (job.customerSessionEndedAt) {await closeEndedPaymentQr(job);return json(res,409,{error:'Customer session ended.'});}
       return json(res, 201, {
         job,
         payment,
@@ -5849,15 +6027,19 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
       return json(res, 400, { error: `Razorpay payment signature verification failed.${modeHint}` });
     }
 
-    if (payment.status === "Success") return json(res, 200, { payment, job });
+    if (payment.status === "Success") { await commitPaymentState(job); return json(res, 200, { payment, job }); }
     payment.status = "Success";
     payment.razorpayPaymentId = body.razorpay_payment_id;
     payment.razorpaySignature = body.razorpay_signature;
     payment.razorpayMode = payment.razorpayMode || config.mode;
     payment.paidAt = new Date().toISOString();
     job.paymentStatus = "Payment Success";
-    if (shouldQueueAfterPayment(job)) job.printStatus = "In Queue";
-    saveData();
+    if (job.customerSessionEndedAt || payment.superseded) {
+      job.printStatus='Payment Success Print Failed';
+      job.failureReason='Payment arrived after the customer session ended. Staff must reconcile printing or refund; do not charge again.';
+      job.paymentRecoveryRequired=true;
+    } else if (shouldQueueAfterPayment(job)) job.printStatus = "In Queue";
+    await commitPaymentState(job);
 
     return json(res, 200, { payment, job });
   }
@@ -5871,6 +6053,7 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
   // already-spent QR on screen with no way to get a fresh one.
   if (req.method === "POST" && url.pathname === "/api/payment/failed") {
     const job = findJob(body.jobId);
+    if (job && integrity.authorize(req,kioskForConfig(job.kioskId),job)) return json(res,202,{job,reported:true});
     if (!job) return json(res, 404, { error: "Payment job was not found." });
 
     const payment = body.razorpay_order_id
@@ -5899,11 +6082,14 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
   if (req.method === "POST" && url.pathname === "/api/print/start") {
     const job = findJob(body.jobId);
     if (!job) return json(res, 404, { error: "Job not found" });
+    await ensurePaymentDurable(job);
     if (job.paymentStatus !== "Payment Success") {
       return json(res, 409, { error: "Payment must be confirmed before printing." });
     }
+    if (job.customerSessionEndedAt || job.paymentRecoveryRequired) return json(res,409,{error:'Customer session ended. Ask staff to reconcile this payment.'});
+    if (job.printStatus === 'Completed' || job.printStatus === 'Printing') return json(res,200,{job,alreadyStarted:true});
     job.printStatus = "Printing";
-    saveData();
+    await commitPaymentState(job);
     return json(res, 200, { job, localAgent: `POST ${localAgentUrl()}/local/print` });
   }
 
@@ -5924,23 +6110,43 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     const hasSuccessfulPayment = db.payments.some(
       (payment) => payment.jobId === job.jobId && payment.status === "Success"
     );
-    if (hasSuccessfulPayment) {
+    if (hasSuccessfulPayment || computePriceAmount(job).amount === 0) {
+      job.invoice ||= integrity.invoice(job);
       job.paymentStatus = "Payment Success";
     }
 
-    return json(res, 200, {
-      job: setJobPrintStatus(job, body.printStatus, {
-        failureReason: body.failureReason,
-        completionConfirmed: body.completionConfirmed
-      })
+    await ensurePaymentDurable(job);
+    if (/completed/i.test(String(body.printStatus || '')) && body.completionConfirmed === false) {
+      body.printStatus='Payment Success Print Failed';
+      body.failureReason='Print completion could not be confirmed. Staff must check before retrying.';
+    }
+    const completion = /completed/i.test(String(body.printStatus || ''));
+    if ((completion || body.printStatus === 'Printing') && job.paymentStatus !== 'Payment Success') {
+      return json(res,409,{error:'Payment must be confirmed before printing.'});
+    }
+    if (job.printStatus === 'Completed' && body.printStatus !== 'Completed') return json(res,200,{job});
+    setJobPrintStatus(job, body.printStatus, {
+      failureReason: body.failureReason,
+      completionConfirmed: body.completionConfirmed
     });
+    await commitPaymentState(job);
+    return json(res, 200, {job});
   }
 
   if (req.method === "GET" && url.pathname.startsWith("/api/print/status/")) {
     const job = findJob(url.pathname.split("/").pop());
     if (!job) return json(res, 404, { error: "Job not found" });
+    if (job.runtimeAuthVersion === 1 && integrity.authenticated(req,kioskForConfig(job.kioskId)) && !job.customerSessionEndedAt && url.searchParams.has('sessionDeadline')) {
+      const deadline=Number(url.searchParams.get('sessionDeadline'));
+      if (Number.isFinite(deadline) && deadline>Date.now() && Math.abs(deadline-Number(job.customerSessionExpiresAt || 0))>1000) {
+        job.customerSessionExpiresAt=Math.min(deadline,Date.now()+180000);
+        await commitPaymentState(job);
+      }
+    }
+    if (job.runtimeAuthVersion === 1 && job.customerSessionExpiresAt <= Date.now() && job.paymentStatus!=='Payment Success') await endCustomerPaymentSession(job);
     await reconcileRazorpayQrPayment(job);
-    return json(res, 200, { jobId: job.jobId, paymentStatus: job.paymentStatus, printStatus: job.printStatus });
+    await ensurePaymentDurable(job);
+    return json(res, 200, { jobId: job.jobId, paymentStatus: job.paymentRecoveryRequired ? "Payment Review Required" : job.paymentStatus, printStatus: job.printStatus, paymentRecoveryRequired:Boolean(job.paymentRecoveryRequired) });
   }
 
   const pathParts = url.pathname.split("/").filter(Boolean);
@@ -6014,9 +6220,10 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
   if (req.method === "GET" && url.pathname === "/api/admin/dashboard") {
     const adminJobs = jobsForAdmin(adminSession);
     const adminKiosks = kiosksForAdmin(adminSession);
+    const today = businessDate(new Date());
     return json(res, 200, {
-      revenueToday: adminJobs.reduce((sum, job) => sum + (job.paymentStatus === "Payment Success" ? job.amount : 0), 0),
-      jobsToday: adminJobs.length,
+      revenueToday: collectedRevenue(adminJobs, today),
+      jobsToday: adminJobs.filter(job => businessDate(job.createdAt || job.date) === today).length,
       failedJobs: adminJobs.filter((job) => String(job.printStatus || "").includes("Failed")).length,
       activeKiosks: adminKiosks.filter((kiosk) => kiosk.status === "online").length
     });
@@ -6025,7 +6232,7 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
   if (req.method === "GET" && url.pathname === "/api/admin/revenue") {
     const adminJobs = jobsForAdmin(adminSession);
     const adminServices = servicesForAdmin(adminSession);
-    const gross = adminJobs.reduce((sum, job) => sum + (job.paymentStatus === "Payment Success" ? Number(job.amount || 0) : 0), 0);
+    const gross = collectedRevenue(adminJobs);
     return json(res, 200, { gross, net: gross, pricing: pricingForServices(adminServices, [...kioskIdsForAdmin(adminSession)]), services: adminServices, config: db.config });
   }
 
@@ -6303,7 +6510,7 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
   return json(res, 404, { error: "Route not found", path: url.pathname });
  } catch (error) {
   console.error("Unhandled request error:", req.url, error);
-  if (!res.headersSent) return json(res, 500, { error: "Internal server error" });
+  if (!res.headersSent) return json(res, error.statusCode || 500, { error: error.statusCode === 503 ? error.message : "Internal server error" });
  }
 });
 
@@ -6403,6 +6610,8 @@ async function startServer() {
   };
 
   checkKioskTimeouts();
+  let sessionSweepBusy=false;
+  setInterval(()=>{if(sessionSweepBusy)return;sessionSweepBusy=true;sweepPaymentSessions().finally(()=>{sessionSweepBusy=false;});},5000).unref();
   setInterval(checkKioskTimeouts, 2000); // Check every 2s so the 5s heartbeat timeout above is caught promptly
 
   // A failure to bind the port (EADDRINUSE from a stray/leftover process still

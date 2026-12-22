@@ -1,9 +1,47 @@
 let Pool;
+const fs = require('node:fs'), path = require('node:path');
 
 const DATABASE_URL = process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
-const DATABASE_SSL = /^(true|1|require)$/i.test(process.env.DATABASE_SSL || process.env.PGSSLMODE || "");
+const parsedUrl = DATABASE_URL ? new URL(DATABASE_URL) : null;
+const sslMode = process.env.DATABASE_SSL || process.env.PGSSLMODE || parsedUrl?.searchParams.get('sslmode') || '';
+const DATABASE_SSL = /^(true|1|require|verify-ca|verify-full)$/i.test(sslMode) || (!sslMode && /\.rds\.amazonaws\.com$/.test(parsedUrl?.hostname || ''));
+function connectionOptions() {
+  const url = DATABASE_URL ? new URL(DATABASE_URL) : null;
+  if (DATABASE_SSL) for (const key of ['ssl','sslmode','sslcert','sslkey','sslrootcert']) url.searchParams.delete(key);
+  const caFile = process.env.DATABASE_SSL_CA_FILE || process.env.PGSSLROOTCERT ||
+    (/\.rds\.amazonaws\.com$/.test(url?.hostname || '') ? path.join(__dirname,'rds-global-bundle.pem') : '');
+  return {connectionString: url ? url.toString() : DATABASE_URL,
+    connectionTimeoutMillis: 5000, query_timeout: 15000,
+    ...(DATABASE_SSL ? {ssl:{rejectUnauthorized:true,...(caFile ? {ca:fs.readFileSync(caFile,'utf8')} : {})}} : {})};
+}
 
-let pool = null;
+let pool = null, writer = null, writerPromise = null, writerLost = false;
+const cache = new Map();
+function cacheRows(name, records = []) {
+  const key = collections[name].keyField;
+  return new Map(records.map(r => [String(r[key]),JSON.stringify(r)]));
+}
+function seedCache(snapshot) {
+  for (const name of Object.keys(collections)) cache.set(name, cacheRows(name,snapshot[name]));
+  for (const name of ['kioskAdmins','projects','releases','pricing','config']) cache.set(name, JSON.stringify(snapshot[name] || {}));
+}
+async function ensureWriter() {
+  if (writerLost) throw new Error('Database writer lease lost; restart backend after checking database connectivity.');
+  if (writer) return;
+  if (writerPromise) return writerPromise;
+  writerPromise = (async()=>{
+    const candidate = await getPool().connect();
+    try {
+      const result = await candidate.query('SELECT pg_try_advisory_lock(hashtext(current_database()), 704303) AS acquired');
+      if (!result.rows[0]?.acquired) throw new Error('Another Printing Kiosk backend owns this database. Use one writer process.');
+      candidate.on('error',()=>{if(writer===candidate)writerLost=true;});
+      candidate.on('end',()=>{if(writer===candidate)writerLost=true;});
+      writer=candidate;
+    } catch(error) {candidate.release();throw error;}
+  })();
+  try {await writerPromise;} finally {writerPromise=null;}
+}
+function healthy() {return !enabled() || Boolean(writer && !writerLost);}
 
 const collections = {
   jobs: { table: "kiosk_jobs", keyColumn: "job_id", keyField: "jobId" },
@@ -25,10 +63,7 @@ function getPool() {
   }
 
   if (!pool) {
-    pool = new Pool({
-      connectionString: DATABASE_URL,
-      ssl: DATABASE_SSL ? { rejectUnauthorized: false } : undefined
-    });
+    pool = new Pool(connectionOptions());
   }
 
   return pool;
@@ -38,6 +73,7 @@ async function initDatabase() {
   const client = getPool();
   if (!client) return false;
 
+  await ensureWriter();
   await client.query(`
     CREATE TABLE IF NOT EXISTS kiosk_jobs (
       job_id TEXT PRIMARY KEY,
@@ -96,7 +132,7 @@ async function loadSnapshot() {
 
   await initDatabase();
 
-  return {
+  const snapshot = {
     jobs: await loadCollection(client, "jobs"),
     payments: await loadCollection(client, "payments"),
     services: await loadCollection(client, "services"),
@@ -108,12 +144,22 @@ async function loadSnapshot() {
     pricing: await loadSetting(client, "pricing", {}),
     config: await loadSetting(client, "config", {})
   };
+  seedCache(snapshot);
+  return snapshot;
 }
 
-async function replaceCollection(client, collection, records = []) {
-  const meta = collections[collection];
-  await client.query(`DELETE FROM ${meta.table}`);
-  await upsertCollection(client, collection, records);
+async function writeDelta(client, collection, records = [], {remove = false} = {}) {
+  const previous = cache.get(collection) || new Map();
+  const next = cacheRows(collection, records);
+  if (next.size !== records.length || records.some(r => !String(r?.[collections[collection].keyField] || '').trim())) throw new Error('Duplicate or invalid record IDs in '+collection);
+  const changed = records.filter(r => previous.get(String(r[collections[collection].keyField])) !== JSON.stringify(r));
+  await upsertCollection(client, collection, changed);
+  if (remove) {
+    const deleted = [...previous.keys()].filter(id => !next.has(id));
+    const meta = collections[collection];
+    if (deleted.length) await client.query(`DELETE FROM ${meta.table} WHERE ${meta.keyColumn} = ANY($1::text[])`,[deleted]);
+  }
+  return () => cache.set(collection, remove ? next : new Map([...previous,...next]));
 }
 
 async function upsertCollection(client, collection, records = []) {
@@ -143,76 +189,37 @@ async function saveSetting(client, key, data) {
   );
 }
 
-async function saveSnapshot(snapshot, { services = false } = {}) {
-  const client = await getPool().connect();
-
+async function saveSnapshot(snapshot, {services = false} = {}) {
+  await ensureWriter();
+  const client = await getPool().connect(), commits = [];
   try {
-    await client.query("BEGIN");
-    await replaceCollection(client, "jobs", snapshot.jobs);
-    await replaceCollection(client, "payments", snapshot.payments);
-    // Jobs, pricing and heartbeat saves must not replace the forms catalogue
-    // from a possibly stale in-memory copy. Only an explicit service save may.
-    if (services) await replaceCollection(client, "services", snapshot.services);
-    await replaceCollection(client, "kiosks", snapshot.kiosks);
-    // Alert history is append/update-only (rows are never removed, only marked
-    // resolved) - upsert here instead of the destructive delete-then-reinsert
-    // replaceCollection uses elsewhere. That way a save from a process with a
-    // stale/partial in-memory alert list (e.g. a second server instance) can
-    // never wipe out alert rows it simply doesn't know about yet.
-    await upsertCollection(client, "alertLogs", snapshot.alertLogs);
-    await saveSetting(client, "kioskAdmins", snapshot.kioskAdmins || []);
-    await saveSetting(client, "projects", snapshot.projects || []);
-    await saveSetting(client, "releases", snapshot.releases || []);
-    await saveSetting(client, "pricing", snapshot.pricing);
-    await saveSetting(client, "config", snapshot.config);
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+    await client.query('BEGIN');
+    for (const name of ['jobs','payments','kiosks','alertLogs',...(services ? ['services'] : [])]) {
+      commits.push(await writeDelta(client,name,snapshot[name] || [],{remove:name !== 'alertLogs'}));
+    }
+    for (const name of ['kioskAdmins','projects','releases','pricing','config']) {
+      const encoded=JSON.stringify(snapshot[name] || {});
+      if (cache.get(name) !== encoded) {await saveSetting(client,name,snapshot[name]);commits.push(()=>cache.set(name,encoded));}
+    }
+    await client.query('COMMIT');
+    commits.forEach(fn=>fn());
+  } catch(error) {await client.query('ROLLBACK').catch(()=>{});throw error;}
+  finally {client.release();}
 }
-
-// A lightweight save for the kiosk heartbeat path (POST /api/kiosk/health,
-// hit every 2s per online kiosk - see electron/printerHealthMonitor.js).
-// That handler only ever touches the kiosk's own row and alert rows, so
-// running it through the full saveSnapshot() above was rewriting the entire
-// jobs/payments/services tables (delete-then-reinsert every row) on every
-// single heartbeat, for no reason - with jobs/payments growing into the
-// hundreds, that meant hundreds of unnecessary queries every 2 seconds,
-// competing with everything else for a database connection and starving
-// real request handling. Upsert-only, mirroring alertLogs above - a
-// heartbeat only ever updates an existing kiosk row, never removes one, so
-// there's nothing here that needs the destructive replace.
 async function saveKioskHeartbeat(kiosks, alertLogs) {
-  const client = await getPool().connect();
-
+  await ensureWriter();
+  const client=await getPool().connect(), commits=[];
   try {
-    await client.query("BEGIN");
-    await upsertCollection(client, "kiosks", kiosks);
-    await upsertCollection(client, "alertLogs", alertLogs);
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+    await client.query('BEGIN');
+    commits.push(await writeDelta(client,'kiosks',kiosks));
+    commits.push(await writeDelta(client,'alertLogs',alertLogs));
+    await client.query('COMMIT');commits.forEach(fn=>fn());
+  } catch(error) {await client.query('ROLLBACK').catch(()=>{});throw error;}
+  finally {client.release();}
 }
-
 async function close() {
-  if (pool) {
-    await pool.end();
-    pool = null;
-  }
+  if (writer) {await writer.query('SELECT pg_advisory_unlock(hashtext(current_database()), 704303)').catch(()=>{});writer.release();writer=null;}
+  if (pool) {await pool.end();pool=null;}
+  writerLost=false;cache.clear();
 }
-
-module.exports = {
-  enabled,
-  initDatabase,
-  loadSnapshot,
-  saveSnapshot,
-  saveKioskHeartbeat,
-  close
-};
+module.exports={enabled,initDatabase,loadSnapshot,saveSnapshot,saveKioskHeartbeat,close,healthy,connectionOptions};

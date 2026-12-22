@@ -42,7 +42,7 @@ function enrollmentKeys(body,kiosk,keys){
   if(body.signingKeyIds===undefined)return undefined; // Older installers retain their existing behavior.
   const ids=body.signingKeyIds;
   if(!Array.isArray(ids)||!ids.length||ids.length>8||new Set(ids).size!==ids.length||ids.some(id=>typeof id!=='string'||!Object.hasOwn(keys,id)))throw Error('Installer signing keys are not supported by this backend');
-  if(kiosk.kioskId==='KIOSK-01')throw Error('KIOSK-01 is excluded from new setup enrollment');
+  if(kiosk.kioskId==='KIOSK-01'&&kiosk.setupIdentityVersion!==1)throw Error('Existing legacy KIOSK-01 identity is protected. Activate a fresh recreated record with the updated installer.');
   if((kiosk.managedUpdateEnabled||kiosk.managedUpdateEnrolledAt||kiosk.managedVersion)&&JSON.stringify([...installedKeyIds(kiosk)].sort())!==JSON.stringify([...ids].sort())&&!recoveryAllowed(body,kiosk))throw Error('Existing kiosk trust cannot be changed by enrollment. Use a new kiosk ID.');
   return [...ids].sort();
 }

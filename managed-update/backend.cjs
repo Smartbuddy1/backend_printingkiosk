@@ -24,12 +24,12 @@ function choose(releases,kiosk,version,channel){
     .filter(r=>(r.policy||'')===(kiosk.managedUpdatePolicy||''))
     .filter(r=>protocol.compare(r.version,version)>0).sort((a,b)=>protocol.compare(b.version,a.version))[0]||null;
 }
-async function handle(req,res,url,body,{db,validateSetup,validateDevice,save,json}) {
+async function handle(req,res,url,body,{db,validateSetup,validateDevice,save,json,edgeRelease=false}) {
   const send=(status,data)=>{json(res,status,data);return true;};
   // Caller has already required a Super Admin session for this prefix.
   if(req.method==='GET'&&['/api/super-admin/managed-update/capabilities','/api/kiosk/managed-update/capabilities'].includes(url.pathname)){
     let signingKeyFingerprints={};try{signingKeyFingerprints=keyPolicy.fingerprints(keys());}catch{}
-    return send(200,{format:protocol.FORMAT,policies:[protocol.POLICY],maxBundleBytes:protocol.LIMIT,features:['signing-key-registration-v1','kiosk03-trust-recovery-v1','runtime-auth-v1','payment-integrity-v1','reusable-kiosk-id-v1'],signingKeyIds:Object.keys(signingKeyFingerprints),signingKeyFingerprints});
+    return send(200,{format:protocol.FORMAT,policies:[protocol.POLICY],maxBundleBytes:protocol.LIMIT,features:['signing-key-registration-v1','kiosk03-trust-recovery-v1','runtime-auth-v1','payment-integrity-v1','reusable-kiosk-id-v1',...(edgeRelease?['edge-uninstall-release-v1']:[])],signingKeyIds:Object.keys(signingKeyFingerprints),signingKeyFingerprints});
   }
   if(req.method==='POST'&&url.pathname==='/api/super-admin/managed-update/artifacts'){
     try{artifacts.store(body.manifest,body.artifact,keys());return send(201,{ok:true,sha256:body.manifest.sha256});}catch(error){return send(400,{error:error.message});}

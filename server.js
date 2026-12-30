@@ -24,6 +24,7 @@ process.on("unhandledRejection", (reason) => {
 });
 
 const integrity = require('./job-integrity.cjs');
+const edgeUninstall = require('./edge-uninstall.cjs');
 const paymentWritesPending = new Set();
 const paymentWriteRevisions = new Map();
 async function commitPaymentState(job) {
@@ -4140,6 +4141,7 @@ function validateKioskActivationRequest(body = {}) {
     };
   }
 
+  if (edgeUninstall.busy(kioskId)) return {status:409,error:"Device release is being saved. Retry shortly."};
   const existingDeviceId = normalizeActivationDeviceId(kiosk.activationDeviceId || kiosk.deviceId || "");
   if (kiosk.activatedAt && existingDeviceId && existingDeviceId !== activationDeviceId) {
     return {
@@ -5118,7 +5120,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (await require("./managed-update/backend.cjs").handle(req, res, url, body, {
-    db, validateSetup: validateKioskActivationRequest, validateDevice: validateKioskDevice,
+    db, edgeRelease: true, validateSetup: validateKioskActivationRequest, validateDevice: validateKioskDevice,
     save: kiosk => saveKioskHeartbeatData(kiosk, []), json
   })) return;
 
@@ -5355,6 +5357,14 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     return json(res, result.status, result.body);
   }
 
+  if (req.method === "POST" && url.pathname === "/api/kiosk/setup/edge-uninstall") {
+    return edgeUninstall.handle(req, body, {
+      db, isWriting: id => paymentCreationLocks.has(id) || paymentWritesPending.has(id),
+      save: kiosk => saveKioskHeartbeatData(kiosk, []),
+      send: (status, result) => json(res, status, result)
+    });
+  }
+
   if (req.method === "POST" && url.pathname === "/api/kiosk/setup/check") {
     const validation = validateKioskActivationRequest(body);
     if (validation.error) {
@@ -5391,6 +5401,7 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     kiosk.status = "online";
     kiosk.activatedAt = kiosk.activatedAt || isoNow();
     kiosk.activationDeviceId = existingDeviceId || activationDeviceId;
+    delete kiosk.edgeRemovalReceipt;
     kiosk.lastOnline = isoNow();
     if (!(await saveKioskHeartbeatData(kiosk, [])).ok) { Object.keys(kiosk).forEach(k=>delete kiosk[k]);Object.assign(kiosk,beforeActivation);return json(res, 502, {error: "Could not persist kiosk activation."}); }
 

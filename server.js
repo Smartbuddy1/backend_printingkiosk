@@ -5357,6 +5357,15 @@ function kioskPrinterHealthAlerts(kiosk = {}) {
     return json(res, result.status, result.body);
   }
 
+  if (req.method === "POST" && url.pathname === "/api/super-admin/edge-recovery") {
+    return edgeUninstall.recover(req, body, {
+      session: readAdminSession(req), db,
+      isWriting: id => paymentCreationLocks.has(id) || paymentWritesPending.has(id),
+      save: kiosk => saveKioskHeartbeatData(kiosk, []),
+      send: (status, result) => json(res, status, result)
+    });
+  }
+
   if (req.method === "POST" && url.pathname === "/api/kiosk/setup/edge-uninstall") {
     return edgeUninstall.handle(req, body, {
       db, isWriting: id => paymentCreationLocks.has(id) || paymentWritesPending.has(id),

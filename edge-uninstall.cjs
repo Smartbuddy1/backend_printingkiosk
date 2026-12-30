@@ -69,6 +69,50 @@ async function handle(req,body,{db,isWriting,save,send}) {
   const changes={status:'offline',activatedAt:null,activationDeviceId:'',deviceId:'',
     managedUpdateEnabled:false,managedUpdateTokenHash:'',edgeRemovalReceipt:receipt,
     edgeRemovedAt:new Date().toISOString()};
+  return persist(k,changes,save,send);
+}
+
+// Last resort after local removal and loss of the original machine. A
+// Super Admin must review one offline record, then explicitly confirm it.
+// Bind confirmation to the exact enrollment and session, never just a label.
+const reviews=new Map();
+async function recover(req,body,{session,db,isWriting,save,send}) {
+  const {kioskId:id,setupCode,action}=body || {};
+  const refuse=()=>send(403,{error:'Verified retired Edge installation required.'});
+  if (session?.role!=='super-admin' || req.headers.origin!==undefined || typeof id!=='string' ||
+      !/^[A-Z0-9-]{1,32}$/.test(id) || typeof setupCode!=='string' ||
+      !/^[A-Z0-9-]{1,16}$/.test(setupCode) || !['review','release'].includes(action)) return refuse();
+  const k=db.kiosks.find(row=>row.kioskId===id);
+  if (!k || k.setupCode!==setupCode || !eligible(k) || !k.activatedAt ||
+      !hex64(k.activationDeviceId) || (k.deviceId && k.deviceId!==k.activationDeviceId) ||
+      !hex64(k.managedUpdateTokenHash) || k.managedUpdateEnabled!==true) return refuse();
+  const last=Date.parse(k.lastOnline);
+  if (saving.has(id) || k.status!=='offline' || typeof k.lastOnline!=='string' || !Number.isFinite(last) ||
+      last>Date.now()-10*60*1000 || hasWork(db,id,isWriting)){
+    return send(409,{error:'Wait for ten minutes offline and reconcile all payments and prints.'});
+  }
+  for(const [key,review] of reviews)if(review.expires<=Date.now())reviews.delete(key);
+  const stamp=crypto.createHash('sha256').update(JSON.stringify([
+    k.activatedAt,k.activationDeviceId,k.managedUpdateTokenHash,k.projectId,k.lastOnline,
+    k.managedUpdateEnrolledAt,k.setupCode,k.adminId,k.managedUpdateSigningKeyIds
+  ])).digest('hex');
+  if(action==='review'){
+    const nonce=crypto.randomBytes(32).toString('hex');
+    reviews.set(id,{nonce,stamp,session,expires:Date.now()+120000});
+    return send(200,{ok:true,kioskId:id,state:'review',lastOnline:new Date(last).toISOString(),nonce});
+  }
+  const review=reviews.get(id);
+  if(!review || review.session!==session || review.stamp!==stamp || review.nonce!==body.nonce ||
+     body.confirm!=='RELEASE RETIRED '+id)return refuse();
+  reviews.delete(id);
+  const at=new Date().toISOString();
+  return persist(k,{status:'offline',activatedAt:null,activationDeviceId:'',deviceId:'',
+    managedUpdateEnabled:false,managedUpdateTokenHash:'',edgeRemovalReceipt:'',
+    edgeRemovedAt:at,edgeAdminRecovery:{at,reason:'retired-installation',role:'super-admin'}},save,send);
+}
+
+async function persist(k,changes,save,send){
+  const id=k.kioskId;
   // Keep setup code, identity version, runtime auth requirement, signing key
   // restrictions, job history, settings and assignments. Revoke before await.
   const old={...k};
@@ -86,6 +130,6 @@ async function handle(req,body,{db,isWriting,save,send}) {
   } finally {
     saving.delete(id);
   }
-  return success('released');
+  return send(200,{ok:true,kioskId:id,state:'released'});
 }
-module.exports={handle,busy:id=>saving.has(id),hasWork};
+module.exports={handle,recover,busy:id=>saving.has(id),hasWork};
